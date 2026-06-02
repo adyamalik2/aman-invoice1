@@ -1,0 +1,46 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+release
+test-artifacts
+.env
+.env.local
+.env.*.local
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Android release signing secrets
+android/local.properties
+android/release-signing.properties
+android/keystores/*.jks
+android/keystores/*.keystore
+
+# Firebase local config
+google-services.json
+android/app/google-services.json
+
+# Android build output
+android/app/build/
+android/app/release/
+android/build/
+android/.gradle/
+android/.kotlin/

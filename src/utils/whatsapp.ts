@@ -1,0 +1,51 @@
+import { DOCUMENT_LABEL, QUOTE_PROCUREMENT_LABEL } from '../constants/app'
+import type { BusinessDocument, Customer } from '../types'
+import { formatDate } from './date'
+import { formatRupiah } from './money'
+import { getQuoteProcurementType } from './quotes'
+
+export const normalizeWhatsAppPhone = (phone: string): string => {
+  const digits = phone.replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.startsWith('0')) return `62${digits.slice(1)}`
+  if (digits.startsWith('8')) return `62${digits}`
+  return digits
+}
+
+export const buildWhatsAppUrl = (phone: string, message: string): string => {
+  const normalizedPhone = normalizeWhatsAppPhone(phone)
+  const target = normalizedPhone ? `/${normalizedPhone}` : ''
+  return `https://wa.me${target}?text=${encodeURIComponent(message)}`
+}
+
+export const buildDocumentMessage = (
+  document: BusinessDocument,
+  customer?: Customer,
+): string => {
+  const label = DOCUMENT_LABEL[document.type]
+  const customerName = customer?.name || document.manualPayerName || 'Pelanggan'
+  const dateLine =
+    document.type === 'quote'
+      ? `Berlaku sampai: ${formatDate(document.validUntil)}.`
+      : document.type === 'invoice'
+        ? `Jatuh tempo: ${formatDate(document.dueDate)}.`
+        : `Tanggal: ${formatDate(document.date)}.`
+  const quoteLines =
+    document.type === 'quote'
+      ? [
+          `Jenis pengadaan: ${QUOTE_PROCUREMENT_LABEL[getQuoteProcurementType(document)]}.`,
+          'Mohon ditandatangani pada kolom TTD pelanggan jika penawaran disetujui.',
+        ]
+      : []
+
+  return [
+    `Halo ${customerName}, berikut ${label.toLowerCase()} ${document.number}.`,
+    dateLine,
+    ...quoteLines,
+    `Total: ${formatRupiah(document.grandTotal)}.`,
+    document.remainingAmount > 0 ? `Sisa pembayaran: ${formatRupiah(document.remainingAmount)}.` : '',
+    'Terima kasih.',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
