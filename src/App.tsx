@@ -37,6 +37,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { Capacitor } from '@capacitor/core'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import { AppShell } from './components/AppShell'
@@ -2525,6 +2526,8 @@ function ProCloudPanel({
 }
 
 function AppInfoPanel() {
+  const [updateStatus, setUpdateStatus] = useState('Belum dicek.')
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false)
   const supportActions = [
     {
       label: 'Kirim Feedback via WhatsApp',
@@ -2539,6 +2542,100 @@ function AppInfoPanel() {
       message: SUPPORT_MESSAGES.help,
     },
   ]
+
+  const checkForUpdate = async () => {
+    if (Capacitor.getPlatform() === 'android' || !('serviceWorker' in navigator)) {
+      setUpdateStatus('Fitur cek update khusus PWA/browser.')
+      return
+    }
+
+    try {
+      setIsCheckingUpdate(true)
+      setUpdateStatus('Mengecek update aplikasi...')
+
+      const registration = await navigator.serviceWorker.getRegistration()
+      if (!registration) {
+        setUpdateStatus('Service worker PWA belum aktif. Coba muat ulang aplikasi.')
+        return
+      }
+
+      const updateFound = new Promise<boolean>((resolve) => {
+        let isResolved = false
+        const finish = (result: boolean) => {
+          if (!isResolved) {
+            isResolved = true
+            resolve(result)
+          }
+        }
+
+        registration.addEventListener(
+          'updatefound',
+          () => {
+            const installingWorker = registration.installing
+            if (!installingWorker) {
+              finish(false)
+              return
+            }
+
+            installingWorker.addEventListener('statechange', () => {
+              if (installingWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                finish(true)
+              }
+            })
+          },
+          { once: true },
+        )
+
+        window.setTimeout(() => finish(Boolean(registration.waiting)), 2500)
+      })
+
+      await registration.update()
+      const hasUpdate = Boolean(registration.waiting) || (await updateFound)
+
+      if (hasUpdate) {
+        setUpdateStatus('Update tersedia. Muat ulang aplikasi untuk memakai versi terbaru.')
+        if (window.confirm('Update aplikasi tersedia. Muat ulang sekarang?')) {
+          window.location.reload()
+        }
+        return
+      }
+
+      setUpdateStatus('Aplikasi sudah versi terbaru.')
+    } catch {
+      setUpdateStatus('Cek update gagal. Coba muat ulang aplikasi atau periksa koneksi.')
+    } finally {
+      setIsCheckingUpdate(false)
+    }
+  }
+
+  const reloadApplication = () => {
+    if (window.confirm('Muat ulang aplikasi sekarang?')) {
+      window.location.reload()
+    }
+  }
+
+  const clearPwaCache = async () => {
+    if (!('caches' in window)) {
+      setUpdateStatus('Cache Storage tidak didukung di browser ini.')
+      return
+    }
+
+    if (!window.confirm('Bersihkan cache PWA? Data dokumen tidak akan dihapus.')) {
+      return
+    }
+
+    try {
+      const cacheNames = await caches.keys()
+      await Promise.all(cacheNames.map((cacheName) => caches.delete(cacheName)))
+      setUpdateStatus(
+        cacheNames.length
+          ? 'Cache PWA dibersihkan. Muat ulang aplikasi untuk mengambil file terbaru.'
+          : 'Tidak ada cache PWA yang perlu dibersihkan.',
+      )
+    } catch {
+      setUpdateStatus('Bersihkan cache PWA gagal. Coba tutup aplikasi lalu buka kembali.')
+    }
+  }
 
   return (
     <section className="panel p-5">
@@ -2569,6 +2666,38 @@ function AppInfoPanel() {
       <p className="mt-3 rounded-lg bg-brand-50 p-3 text-sm font-semibold text-brand-700">
         Aplikasi masih tahap pengembangan dan masukan pengguna sangat membantu.
       </p>
+      <section className="mt-4 rounded-lg border border-slate-200 p-4">
+        <h3 className="text-sm font-bold text-slate-900">Update Aplikasi</h3>
+        <div className="mt-3 grid gap-2 text-sm">
+          <SummaryLine label="Versi saat ini" value={APP_VERSION} />
+          <SummaryLine label="Status update" value={updateStatus} />
+        </div>
+        <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
+          PWA kadang masih menyimpan versi lama karena cache/service worker. Jika aplikasi belum berubah setelah update, gunakan tombol refresh atau bersihkan cache.
+        </p>
+        <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-700">
+          Bersihkan cache hanya menghapus file aplikasi yang tersimpan, bukan data dokumen Anda.
+        </p>
+        <div className="mt-4 space-y-2">
+          <button
+            type="button"
+            className="btn btn-secondary w-full"
+            disabled={isCheckingUpdate}
+            onClick={() => void checkForUpdate()}
+          >
+            <Search className="h-4 w-4" aria-hidden="true" />
+            {isCheckingUpdate ? 'Mengecek...' : 'Cek Update'}
+          </button>
+          <button type="button" className="btn btn-secondary w-full" onClick={reloadApplication}>
+            <RotateCcw className="h-4 w-4" aria-hidden="true" />
+            Muat Ulang Aplikasi
+          </button>
+          <button type="button" className="btn btn-secondary w-full" onClick={() => void clearPwaCache()}>
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            Bersihkan Cache PWA
+          </button>
+        </div>
+      </section>
       <div className="mt-4 space-y-2">
         {supportActions.map((action) => (
           <button
