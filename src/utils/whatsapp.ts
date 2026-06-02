@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core'
 import { DOCUMENT_LABEL, QUOTE_PROCUREMENT_LABEL } from '../constants/app'
 import type { BusinessDocument, Customer } from '../types'
 import { formatDate } from './date'
@@ -14,8 +15,37 @@ export const normalizeWhatsAppPhone = (phone: string): string => {
 
 export const buildWhatsAppUrl = (phone: string, message: string): string => {
   const normalizedPhone = normalizeWhatsAppPhone(phone)
-  const target = normalizedPhone ? `/${normalizedPhone}` : ''
+  const target = normalizedPhone ? `/${normalizedPhone}` : '/'
   return `https://wa.me${target}?text=${encodeURIComponent(message)}`
+}
+
+export const buildWhatsAppIntentUrl = (phone: string, message: string): string => {
+  const normalizedPhone = normalizeWhatsAppPhone(phone)
+  const params = new URLSearchParams()
+
+  if (normalizedPhone) {
+    params.set('phone', normalizedPhone)
+  }
+
+  params.set('text', message)
+
+  return [
+    `intent://send?${params.toString()}`,
+    '#Intent;',
+    'scheme=whatsapp;',
+    'package=com.whatsapp;',
+    `S.browser_fallback_url=${encodeURIComponent(buildWhatsAppUrl(phone, message))};`,
+    'end',
+  ].join('')
+}
+
+export const openWhatsAppMessage = (phone: string, message: string): void => {
+  const url =
+    Capacitor.getPlatform() === 'android'
+      ? buildWhatsAppIntentUrl(phone, message)
+      : buildWhatsAppUrl(phone, message)
+
+  window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 export const buildDocumentMessage = (

@@ -47,6 +47,7 @@ import { StatusBadge } from './components/StatusBadge'
 import {
   DOCUMENT_LABEL,
   DOCUMENT_TEMPLATE_LABEL,
+  APP_NAME,
   PAYMENT_METHOD_LABEL,
   QUOTE_APPROVAL_STATUS_LABEL,
   QUOTE_FOLLOW_UP_STATUS_LABEL,
@@ -114,7 +115,9 @@ import {
   getQuoteProcurementType,
 } from './utils/quotes'
 import { createBackupPayload, parseBackupPayload } from './utils/backup'
-import { buildDocumentMessage, buildWhatsAppUrl } from './utils/whatsapp'
+import { buildDocumentMessage, openWhatsAppMessage } from './utils/whatsapp'
+
+declare const __APP_VERSION__: string
 
 type ViewState =
   | { kind: 'main' }
@@ -133,6 +136,20 @@ const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'transfer', 'qris', 'other']
 const QUOTE_PROCUREMENT_TYPES: QuoteProcurementType[] = ['services', 'goods', 'mixed']
 const QUOTE_APPROVAL_STATUSES: QuoteApprovalStatus[] = ['pending', 'approved', 'rejected']
 const QUOTE_FOLLOW_UP_STATUSES: QuoteFollowUpStatus[] = ['open', 'scheduled', 'done', 'lost']
+const APP_VERSION = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '0.0.0'
+const APP_RELEASE_STATUS = 'Beta / Release Candidate'
+const SUPPORT_WHATSAPP_PHONE = '082210768038'
+const APP_WEBSITE_URL = 'https://amandigital.web.id/aman-invoice1/'
+const SUPPORT_MESSAGES = {
+  feedback: 'Halo AMAN Digital, saya ingin memberi feedback untuk AMAN Invoice:\n\n',
+  bug: [
+    'Halo AMAN Digital, saya menemukan kendala di AMAN Invoice.',
+    'Perangkat:',
+    'Browser/APK:',
+    'Cerita masalah:',
+  ].join('\n'),
+  help: 'Halo AMAN Digital, saya butuh bantuan menggunakan AMAN Invoice.',
+}
 
 const getStatusOptions = (type: DocumentType, currentStatus: DocumentStatus): DocumentStatus[] =>
   type === 'quote' && currentStatus === 'converted'
@@ -1531,15 +1548,14 @@ function CustomerDetailPanel({
         </div>
         <div className="flex flex-wrap gap-2">
           {customer.phone ? (
-            <a
+            <button
+              type="button"
               className="btn btn-primary"
-              href={buildWhatsAppUrl(customer.phone, `Halo ${customer.name},`)}
-              rel="noreferrer"
-              target="_blank"
+              onClick={() => openWhatsAppMessage(customer.phone, `Halo ${customer.name},`)}
             >
               <MessageCircle className="h-4 w-4" aria-hidden="true" />
               WhatsApp
-            </a>
+            </button>
           ) : null}
           <button type="button" className="btn btn-secondary" onClick={onEdit}>
             <Edit3 className="h-4 w-4" aria-hidden="true" />
@@ -1579,15 +1595,14 @@ function CustomerDetailPanel({
               {statementCopied ? 'Disalin' : 'Salin'}
             </button>
             {customer.phone ? (
-              <a
+              <button
+                type="button"
                 className="btn btn-primary"
-                href={buildWhatsAppUrl(customer.phone, statementMessage)}
-                rel="noreferrer"
-                target="_blank"
+                onClick={() => openWhatsAppMessage(customer.phone, statementMessage)}
               >
                 <MessageCircle className="h-4 w-4" aria-hidden="true" />
                 WA Statement
-              </a>
+              </button>
             ) : null}
             <button type="button" className="btn btn-secondary" onClick={() => void exportStatementCsv()}>
               <Download className="h-4 w-4" aria-hidden="true" />
@@ -1845,16 +1860,17 @@ function ReportsScreen({
                         <Bell className="h-4 w-4" aria-hidden="true" />
                         Notif
                       </button>
-                      <a
+                      <button
+                        type="button"
                         className="btn btn-primary"
-                        href={buildWhatsAppUrl(customer?.phone || '', message)}
-                        onClick={() => void handleReminderAction(document, message, 'whatsapp')}
-                        rel="noreferrer"
-                        target="_blank"
+                        onClick={() => {
+                          openWhatsAppMessage(customer?.phone || '', message)
+                          void handleReminderAction(document, message, 'whatsapp')
+                        }}
                       >
                         <MessageCircle className="h-4 w-4" aria-hidden="true" />
                         WA
-                      </a>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1951,15 +1967,14 @@ function ReportsScreen({
                                 <Clipboard className="h-4 w-4" aria-hidden="true" />
                                 {copiedQuoteId === document.id ? 'Disalin' : 'Salin'}
                               </button>
-                              <a
+                              <button
+                                type="button"
                                 className="btn btn-primary"
-                                href={buildWhatsAppUrl(customer?.phone || '', message)}
-                                rel="noreferrer"
-                                target="_blank"
+                                onClick={() => openWhatsAppMessage(customer?.phone || '', message)}
                               >
                                 <MessageCircle className="h-4 w-4" aria-hidden="true" />
                                 WA
-                              </a>
+                              </button>
                             </div>
                           </div>
                         </article>
@@ -2323,6 +2338,8 @@ function SettingsScreen({
           onCloudPackage={onCloudPackage}
         />
 
+        <AppInfoPanel />
+
         <section className="panel p-5">
           <h2 className="text-lg font-bold tracking-normal">PWA + Android</h2>
           <p className="mt-2 text-sm text-slate-500">
@@ -2507,6 +2524,68 @@ function ProCloudPanel({
   )
 }
 
+function AppInfoPanel() {
+  const supportActions = [
+    {
+      label: 'Kirim Feedback via WhatsApp',
+      message: SUPPORT_MESSAGES.feedback,
+    },
+    {
+      label: 'Laporkan Bug via WhatsApp',
+      message: SUPPORT_MESSAGES.bug,
+    },
+    {
+      label: 'Minta Bantuan via WhatsApp',
+      message: SUPPORT_MESSAGES.help,
+    },
+  ]
+
+  return (
+    <section className="panel p-5">
+      <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
+        <ShieldCheck className="h-5 w-5 text-brand-700" aria-hidden="true" />
+        Tentang AMAN Invoice
+      </h2>
+      <div className="mt-4 grid gap-2 text-sm">
+        <SummaryLine label="Nama aplikasi" value={APP_NAME} />
+        <SummaryLine label="Versi" value={APP_VERSION} />
+        <SummaryLine label="Status" value={APP_RELEASE_STATUS} />
+        <SummaryLine label="Brand" value="AMAN Digital" />
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3">
+          <span className="text-slate-500">Website</span>
+          <a
+            className="text-right font-semibold text-brand-700"
+            href={APP_WEBSITE_URL}
+            rel="noreferrer"
+            target="_blank"
+          >
+            amandigital.web.id/aman-invoice1
+          </a>
+        </div>
+      </div>
+      <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
+        Data tersimpan lokal di perangkat. Backup lokal disarankan rutin.
+      </p>
+      <p className="mt-3 rounded-lg bg-brand-50 p-3 text-sm font-semibold text-brand-700">
+        Aplikasi masih tahap pengembangan dan masukan pengguna sangat membantu.
+      </p>
+      <div className="mt-4 space-y-2">
+        {supportActions.map((action) => (
+          <button
+            key={action.label}
+            type="button"
+            className="btn btn-secondary w-full"
+            onClick={() => openWhatsAppMessage(SUPPORT_WHATSAPP_PHONE, action.message)}
+          >
+            <MessageCircle className="h-4 w-4" aria-hidden="true" />
+            {action.label}
+          </button>
+        ))}
+      </div>
+    </section>
+  )
+}
+
 function DocumentDetailScreen({
   businessProfile,
   customer,
@@ -2611,7 +2690,7 @@ function DocumentDetailScreen({
       })
 
       if (result === 'downloaded') {
-        window.open(buildWhatsAppUrl(customer?.phone || '', message), '_blank', 'noopener,noreferrer')
+        openWhatsAppMessage(customer?.phone || '', message)
       }
 
       onShared(result === 'shared' ? 'PDF berhasil dibagikan.' : 'PDF diunduh, WhatsApp dibuka untuk dikirim.')
@@ -2642,11 +2721,7 @@ function DocumentDetailScreen({
   }
 
   const openWhatsApp = () => {
-    window.open(
-      buildWhatsAppUrl(customer?.phone || '', message),
-      '_blank',
-      'noopener,noreferrer',
-    )
+    openWhatsAppMessage(customer?.phone || '', message)
   }
 
   return (

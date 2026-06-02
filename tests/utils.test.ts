@@ -45,7 +45,12 @@ import {
   getQuoteProcurementType,
 } from '../src/utils/quotes'
 import { formatTerbilangRupiah } from '../src/utils/terbilang'
-import { buildDocumentMessage, buildWhatsAppUrl, normalizeWhatsAppPhone } from '../src/utils/whatsapp'
+import {
+  buildDocumentMessage,
+  buildWhatsAppIntentUrl,
+  buildWhatsAppUrl,
+  normalizeWhatsAppPhone,
+} from '../src/utils/whatsapp'
 
 const line = (patch: Partial<DocumentLineItem> = {}): DocumentLineItem => ({
   id: 'line_001',
@@ -430,9 +435,20 @@ describe('data safety reports', () => {
 describe('export and share helpers', () => {
   it('builds richer WhatsApp document messages and URLs', () => {
     expect(buildWhatsAppUrl('0812-3456-7890', 'Halo')).toBe('https://wa.me/6281234567890?text=Halo')
-    expect(buildWhatsAppUrl('', 'Halo')).toBe('https://wa.me?text=Halo')
+    expect(buildWhatsAppUrl('', 'Halo')).toBe('https://wa.me/?text=Halo')
     expect(normalizeWhatsAppPhone('812-3456-7890')).toBe('6281234567890')
     expect(buildDocumentMessage(invoice(), customer())).toContain('Jatuh tempo: 08 Jun 2026.')
+  })
+
+  it('builds Android WhatsApp intent URLs with web fallback', () => {
+    const intentUrl = buildWhatsAppIntentUrl('0812-3456-7890', 'Halo')
+    const textOnlyIntentUrl = buildWhatsAppIntentUrl('', 'Halo')
+
+    expect(intentUrl).toContain('package=com.whatsapp;')
+    expect(intentUrl).toContain('phone=6281234567890')
+    expect(intentUrl).toContain('S.browser_fallback_url=https%3A%2F%2Fwa.me%2F6281234567890%3Ftext%3DHalo;')
+    expect(textOnlyIntentUrl).toContain('intent://send?text=Halo')
+    expect(textOnlyIntentUrl).toContain('S.browser_fallback_url=https%3A%2F%2Fwa.me%2F%3Ftext%3DHalo;')
   })
 
   it('adds quotation procurement and approval context to WhatsApp messages', () => {
