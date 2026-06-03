@@ -685,7 +685,7 @@ function App() {
         : {
             home: 'Beranda',
             documents: 'Dokumen',
-            customers: 'Pelanggan & Item',
+            customers: 'Pelanggan',
             reports: 'Laporan',
             settings: 'Pengaturan',
           }[screen]
@@ -693,17 +693,19 @@ function App() {
   const subtitle =
     view.kind === 'main'
       ? {
-          home: 'Ringkasan cepat kondisi dokumen usaha.',
-          documents: 'Kelola penawaran, invoice, dan kwitansi dari satu tempat.',
-          customers: 'Simpan pelanggan dan item agar dokumen lebih cepat dibuat.',
-          reports: 'Pantau tagihan, pembayaran, dan pelanggan utama.',
-          settings: 'Atur profil usaha, backup, dan restore data lokal.',
+          home: 'Pantau ringkasan usaha dan tagihan Anda dengan cepat.',
+          documents: 'Kelola penawaran, invoice, dan kwitansi dengan mudah.',
+          customers: 'Kelola data pelanggan Anda dengan mudah.',
+          reports: 'Pantau pendapatan, tagihan, dan performa usaha dengan cepat.',
+          settings: 'Atur profil usaha, dokumen, backup, dan preferensi aplikasi dengan mudah.',
         }[screen]
       : undefined
 
   let content: React.ReactNode
 
-  if (data.loading || !data.businessProfile) {
+  if (data.error) {
+    content = <LocalDataErrorState message={data.error} onRetry={() => void data.reload()} />
+  } else if (data.loading || !data.businessProfile) {
     content = <LoadingState />
   } else if (view.kind === 'form') {
     content = (
@@ -779,7 +781,6 @@ function App() {
           businessProfile={businessProfile}
           customers={data.customers}
           documents={activeDocuments}
-          lastBackupAt={lastBackupAt}
           payments={activePayments}
           onCreate={openCreateForm}
           onNavigate={navigate}
@@ -934,11 +935,28 @@ function LoadingState() {
   )
 }
 
+function LocalDataErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="grid min-h-80 place-items-center rounded-lg border border-red-200 bg-red-50 p-6 text-center">
+      <div className="max-w-md">
+        <AlertTriangle className="mx-auto h-10 w-10 text-red-600" aria-hidden="true" />
+        <h2 className="mt-3 text-lg font-bold tracking-normal text-red-900">Data lokal belum bisa dibuka</h2>
+        <p className="mt-2 text-sm text-red-700">
+          Tutup lalu buka ulang aplikasi. Jika masih muncul, coba refresh aplikasi atau restore dari backup terakhir.
+        </p>
+        <p className="mt-3 rounded-lg bg-white/70 p-3 text-xs font-semibold text-red-700">{message}</p>
+        <button type="button" className="btn btn-danger mt-4" onClick={onRetry}>
+          Coba Lagi
+        </button>
+      </div>
+    </div>
+  )
+}
+
 interface HomeScreenProps {
   businessProfile: BusinessProfile
   customers: Customer[]
   documents: BusinessDocument[]
-  lastBackupAt: string
   payments: Payment[]
   onCreate: (type: DocumentType) => void
   onNavigate: (screen: MainScreen) => void
@@ -949,7 +967,6 @@ function HomeScreen({
   businessProfile,
   customers,
   documents,
-  lastBackupAt,
   payments,
   onCreate,
   onNavigate,
@@ -957,6 +974,10 @@ function HomeScreen({
 }: HomeScreenProps) {
   const today = todayISO()
   const currentMonth = today.slice(0, 7)
+  const currentMonthLabel = new Date(`${currentMonth}-01T00:00:00`).toLocaleDateString('id-ID', {
+    month: 'long',
+    year: 'numeric',
+  })
   const monthlyQuotes = documents.filter(
     (document) => document.type === 'quote' && document.date.startsWith(currentMonth),
   )
@@ -964,35 +985,127 @@ function HomeScreen({
     (document) => document.type === 'invoice' && document.date.startsWith(currentMonth),
   )
   const monthlyPayments = payments.filter((payment) => payment.date.startsWith(currentMonth))
+  const monthlyQuoteTotal = monthlyQuotes.reduce((total, document) => total + document.grandTotal, 0)
+  const monthlyInvoiceTotal = monthlyInvoices.reduce((total, document) => total + document.grandTotal, 0)
+  const monthlyPaymentTotal = monthlyPayments.reduce((total, payment) => total + payment.amount, 0)
   const unpaidInvoices = documents.filter(
     (document) => document.type === 'invoice' && document.remainingAmount > 0 && document.status !== 'cancelled',
   )
   const reminderLeadDays = businessProfile.reminderLeadDays || 7
   const dueSoon = getReminderInvoices(unpaidInvoices, today, reminderLeadDays)
+  const outstandingQuotes = getOutstandingQuotes(documents)
+  const outstandingTotal = unpaidInvoices.reduce((total, document) => total + document.remainingAmount, 0)
+  const collectionRate = monthlyInvoiceTotal
+    ? Math.min(100, Math.round((monthlyPaymentTotal / monthlyInvoiceTotal) * 100))
+    : 0
+  const recentDocuments = [...documents].sort((first, second) => {
+    const firstDate = first.updatedAt || first.createdAt || first.date
+    const secondDate = second.updatedAt || second.createdAt || second.date
+    return secondDate.localeCompare(firstDate)
+  })
+  const paidInvoices = documents.filter((document) => document.type === 'invoice' && document.remainingAmount === 0)
+  const unpaidCustomers = customers.filter((customer) =>
+    unpaidInvoices.some((document) => document.customerId === customer.id),
+  )
+  const attentionItems = [
+    dueSoon[0]
+      ? {
+          icon: CalendarClock,
+          label: getInvoiceReminderInfo(dueSoon[0], today, reminderLeadDays).label,
+          meta: `${dueSoon[0].number} - ${
+            customers.find((customer) => customer.id === dueSoon[0].customerId)?.name || 'Pelanggan'
+          }`,
+          status: dueSoon[0].dueDate < today ? 'Jatuh tempo' : 'Tempo dekat',
+          tone: 'red' as const,
+          onOpen: () => onOpenDocument(dueSoon[0].id),
+        }
+      : null,
+    outstandingQuotes[0]
+      ? {
+          icon: FileText,
+          label: 'Quote menunggu tindak lanjut',
+          meta: `${outstandingQuotes[0].number} - ${
+            customers.find((customer) => customer.id === outstandingQuotes[0].customerId)?.name || 'Pelanggan'
+          }`,
+          status: STATUS_LABEL[outstandingQuotes[0].status],
+          tone: 'amber' as const,
+          onOpen: () => onOpenDocument(outstandingQuotes[0].id),
+        }
+      : null,
+    unpaidCustomers.length
+      ? {
+          icon: Users,
+          label: 'Pelanggan belum bayar',
+          meta: `${formatPlainNumber(unpaidCustomers.length)} pelanggan dengan tagihan belum dibayar`,
+          status: 'Belum dibayar',
+          tone: 'red' as const,
+          onOpen: () => onNavigate('reports'),
+        }
+      : null,
+  ].filter(Boolean) as Array<{
+    icon: typeof FileText
+    label: string
+    meta: string
+    onOpen: () => void
+    status: string
+    tone: 'amber' | 'red'
+  }>
+  const activityItems = [
+    ...recentDocuments.slice(0, 2).map((document) => ({
+      icon: document.type === 'invoice' ? CreditCard : document.type === 'receipt' ? Receipt : FileText,
+      label: `${DOCUMENT_LABEL[document.type]} ${document.number} dibuat`,
+      meta: customers.find((customer) => customer.id === document.customerId)?.name || document.manualPayerName || 'Pelanggan',
+      onOpen: () => onOpenDocument(document.id),
+      time: formatDate(document.date),
+      tone:
+        document.type === 'invoice'
+          ? 'bg-violet-50 text-violet-700'
+          : document.type === 'receipt'
+            ? 'bg-orange-50 text-orange-700'
+            : 'bg-blue-50 text-blue-700',
+    })),
+    ...payments.slice(0, 1).map((payment) => {
+      const invoice = documents.find((document) => document.id === payment.documentId)
+      return {
+        icon: Wallet,
+        label: `Pembayaran ${formatRupiah(payment.amount)} diterima`,
+        meta: invoice?.number || 'Invoice',
+        onOpen: () => {
+          if (invoice) onOpenDocument(invoice.id)
+        },
+        time: formatDate(payment.date),
+        tone: 'bg-brand-50 text-brand-700',
+      }
+    }),
+  ].slice(0, 3)
   const profileComplete = Boolean(businessProfile.name && businessProfile.phone)
 
   const metrics = [
     {
-      label: 'Total Penawaran',
-      value: formatRupiah(monthlyQuotes.reduce((total, document) => total + document.grandTotal, 0)),
+      label: 'Penawaran Bulan Ini',
+      value: formatRupiah(monthlyQuoteTotal),
+      detail: `${formatPlainNumber(monthlyQuotes.length)} dokumen bulan ini`,
       icon: FileText,
       tone: 'bg-blue-50 text-blue-700',
     },
     {
-      label: 'Total Tagihan',
-      value: formatRupiah(monthlyInvoices.reduce((total, document) => total + document.grandTotal, 0)),
+      label: 'Tagihan Bulan Ini',
+      value: formatRupiah(monthlyInvoiceTotal),
+      detail: `${formatPlainNumber(monthlyInvoices.length)} invoice bulan ini`,
       icon: CreditCard,
       tone: 'bg-brand-50 text-brand-700',
     },
     {
-      label: 'Total Terbayar',
-      value: formatRupiah(monthlyPayments.reduce((total, payment) => total + payment.amount, 0)),
+      label: 'Sudah Dibayar',
+      value: formatRupiah(monthlyPaymentTotal),
+      detail: `${collectionRate}% dari tagihan bulan ini`,
       icon: Wallet,
       tone: 'bg-emerald-50 text-emerald-700',
     },
     {
       label: 'Belum Dibayar',
-      value: formatRupiah(unpaidInvoices.reduce((total, document) => total + document.remainingAmount, 0)),
+      value: formatRupiah(outstandingTotal),
+      detail: `${formatPlainNumber(unpaidInvoices.length)} invoice belum lunas`,
       icon: Bell,
       tone: 'bg-amber-50 text-amber-700',
     },
@@ -1000,12 +1113,19 @@ function HomeScreen({
 
   return (
     <div className="space-y-5">
+      <div className="flex justify-end">
+        <span className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-600 shadow-sm">
+          <CalendarClock className="h-4 w-4 text-brand-700" aria-hidden="true" />
+          {currentMonthLabel}
+        </span>
+      </div>
+
       {!profileComplete ? (
-        <div className="panel flex flex-col gap-4 p-5 md:flex-row md:items-center md:justify-between">
+        <div className="panel flex flex-col gap-4 border-amber-200 bg-amber-50 p-5 md:flex-row md:items-center md:justify-between">
           <div>
-            <p className="text-sm font-semibold text-brand-700">Profil usaha belum lengkap</p>
+            <p className="text-sm font-semibold text-amber-700">Profil usaha belum lengkap</p>
             <h2 className="mt-1 text-xl font-bold tracking-normal">Isi nama usaha dan WhatsApp dulu</h2>
-            <p className="mt-1 text-sm text-slate-500">
+            <p className="mt-1 text-sm text-amber-800/80">
               Dokumen tetap bisa dibuat, tetapi preview akan memakai placeholder sampai profil diisi.
             </p>
           </div>
@@ -1016,98 +1136,104 @@ function HomeScreen({
         </div>
       ) : null}
 
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section className="grid grid-cols-2 gap-3 xl:grid-cols-4">
         {metrics.map((metric) => {
           const Icon = metric.icon
           return (
-            <div key={metric.label} className="panel p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-sm font-semibold text-slate-500">{metric.label}</p>
-                <span className={`flex h-10 w-10 items-center justify-center rounded-md ${metric.tone}`}>
-                  <Icon className="h-5 w-5" aria-hidden="true" />
+            <div key={metric.label} className="panel p-3 sm:p-4">
+              <div className="flex items-start gap-3 sm:items-center sm:gap-4">
+                <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${metric.tone}`}>
+                  <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
                 </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-500 sm:text-sm">{metric.label}</p>
+                  <p className="mt-1 break-words text-xl font-bold tracking-normal text-slate-950 sm:text-2xl">
+                    {metric.value}
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-slate-400">{metric.detail}</p>
+                </div>
               </div>
-              <p className="mt-4 text-2xl font-bold tracking-normal text-slate-950">{metric.value}</p>
-              <p className="mt-1 text-xs text-slate-400">Bulan ini</p>
             </div>
           )
         })}
       </section>
 
-      <section className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
-        <div className="panel p-5">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-bold tracking-normal">Aksi Cepat</h2>
-              <p className="text-sm text-slate-500">Mulai dari dokumen yang paling sering dipakai.</p>
-            </div>
+      <section className="panel p-5">
+        <div className="grid gap-5 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:items-center">
+          <div className="flex h-24 w-24 items-center justify-center rounded-full bg-brand-50 ring-8 ring-slate-100">
+            <span className="text-2xl font-bold text-slate-950">{collectionRate}%</span>
           </div>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <button type="button" className="btn btn-primary justify-start" onClick={() => onCreate('quote')}>
-              <FileText className="h-4 w-4" aria-hidden="true" />
-              Penawaran
-            </button>
-            <button type="button" className="btn btn-secondary justify-start" onClick={() => onCreate('invoice')}>
-              <CreditCard className="h-4 w-4" aria-hidden="true" />
-              Invoice
-            </button>
-            <button type="button" className="btn btn-secondary justify-start" onClick={() => onCreate('receipt')}>
-              <Receipt className="h-4 w-4" aria-hidden="true" />
-              Kwitansi
-            </button>
-          </div>
-
-          <div className="mt-6 grid gap-3 border-t border-slate-100 pt-5 sm:grid-cols-3">
-            <InfoTile label="Pelanggan" value={formatPlainNumber(customers.length)} />
-            <InfoTile label="Dokumen" value={formatPlainNumber(documents.length)} />
-            <InfoTile
-              label="Backup"
-              value={lastBackupAt ? formatDate(lastBackupAt.slice(0, 10)) : 'Belum ada'}
-            />
-          </div>
-        </div>
-
-        <div className="panel p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-lg font-bold tracking-normal">Jatuh Tempo</h2>
-            <button type="button" className="text-sm font-semibold text-brand-700" onClick={() => onNavigate('documents')}>
-              Lihat semua
-            </button>
-          </div>
-          {dueSoon.length ? (
-            <div className="space-y-3">
-              {dueSoon.slice(0, 4).map((document) => (
-                <DueSoonButton
-                  key={document.id}
-                  document={document}
-                  reminder={getInvoiceReminderInfo(document, today, reminderLeadDays)}
-                  onOpen={() => onOpenDocument(document.id)}
-                />
-              ))}
-            </div>
-          ) : (
-            <p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-500">
-              Tidak ada invoice jatuh tempo dalam 7 hari.
+          <div>
+            <h2 className="text-xl font-bold tracking-normal">
+              {formatPlainNumber(paidInvoices.length)} dari {formatPlainNumber(monthlyInvoices.length)} invoice sudah dibayar
+            </h2>
+            <p className="mt-1 text-sm text-slate-500">
+              Sisa tagihan belum dibayar <span className="font-bold text-red-600">{formatRupiah(outstandingTotal)}</span>
             </p>
-          )}
+            <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100">
+              <div className="h-full rounded-full bg-brand-600" style={{ width: `${collectionRate}%` }} />
+            </div>
+          </div>
+          <button type="button" className="btn btn-primary" onClick={() => onNavigate('reports')}>
+            Lihat Detail
+          </button>
         </div>
       </section>
 
       <section className="panel p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-bold tracking-normal">Dokumen Terbaru</h2>
-          <button type="button" className="text-sm font-semibold text-brand-700" onClick={() => onNavigate('documents')}>
-            Buka Dokumen
+        <h2 className="mb-4 text-lg font-bold tracking-normal">Aksi Cepat</h2>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <HomeActionTile icon={CreditCard} label="Buat Invoice" onClick={() => onCreate('invoice')} primary />
+          <HomeActionTile icon={FileText} label="Buat Quote" onClick={() => onCreate('quote')} />
+          <HomeActionTile icon={UserPlus} label="Tambah Pelanggan" onClick={() => onNavigate('customers')} />
+          <HomeActionTile icon={BarChart3} label="Lihat Laporan" onClick={() => onNavigate('reports')} />
+        </div>
+      </section>
+
+      <section className="panel overflow-hidden p-0">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 p-5">
+          <h2 className="text-lg font-bold tracking-normal">Perlu Perhatian</h2>
+          <button type="button" className="text-sm font-semibold text-brand-700" onClick={() => onNavigate('reports')}>
+            Lihat semua
           </button>
         </div>
-        {documents.length ? (
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {documents.slice(0, 6).map((document) => (
-              <DocumentMiniCard
-                key={document.id}
-                document={document}
-                customer={customers.find((customer) => customer.id === document.customerId)}
-                onOpen={() => onOpenDocument(document.id)}
+        {attentionItems.length ? (
+          <div className="divide-y divide-slate-100">
+            {attentionItems.map((item) => (
+              <HomeListRow
+                key={`${item.label}-${item.meta}`}
+                icon={item.icon}
+                label={item.label}
+                meta={item.meta}
+                status={item.status}
+                tone={item.tone}
+                onOpen={item.onOpen}
+              />
+            ))}
+          </div>
+        ) : (
+          <p className="p-5 text-sm text-slate-500">Belum ada pekerjaan yang perlu ditindaklanjuti.</p>
+        )}
+      </section>
+
+      <section className="panel overflow-hidden p-0">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 p-5">
+          <h2 className="text-lg font-bold tracking-normal">Aktivitas Terbaru</h2>
+          <button type="button" className="text-sm font-semibold text-brand-700" onClick={() => onNavigate('documents')}>
+            Lihat semua
+          </button>
+        </div>
+        {activityItems.length ? (
+          <div className="divide-y divide-slate-100">
+            {activityItems.map((item) => (
+              <HomeActivityRow
+                key={`${item.label}-${item.time}`}
+                icon={item.icon}
+                label={item.label}
+                meta={item.meta}
+                onOpen={item.onOpen}
+                time={item.time}
+                tone={item.tone}
               />
             ))}
           </div>
@@ -1134,62 +1260,131 @@ function InfoTile({ label, value }: { label: string; value: string }) {
   )
 }
 
-function DueSoonButton({
-  document,
-  onOpen,
-  reminder,
+function HomeActionTile({
+  icon: Icon,
+  label,
+  onClick,
+  primary = false,
 }: {
-  document: BusinessDocument
-  onOpen: () => void
-  reminder: ReturnType<typeof getInvoiceReminderInfo>
+  icon: typeof FileText
+  label: string
+  onClick: () => void
+  primary?: boolean
 }) {
   return (
     <button
       type="button"
-      className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-200 p-3 text-left hover:bg-slate-50"
-      onClick={onOpen}
+      className={`flex min-h-28 flex-col items-center justify-center gap-3 rounded-lg border p-4 text-center text-base font-bold transition ${
+        primary
+          ? 'border-brand-600 bg-brand-600 text-white shadow-sm'
+          : 'border-brand-100 bg-brand-50/50 text-brand-700 hover:bg-brand-50'
+      }`}
+      onClick={onClick}
     >
-      <span>
-        <span className="block text-sm font-bold">{document.number}</span>
-        <span className="text-xs text-slate-500">Tempo {formatDate(document.dueDate)}</span>
-      </span>
-      <span className="text-right">
-        <span className={`mb-1 inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${reminder.tone}`}>
-          {reminder.label}
-        </span>
-        <span className="block text-sm font-bold text-amber-700">{formatRupiah(document.remainingAmount)}</span>
-      </span>
+      <Icon className="h-8 w-8" aria-hidden="true" />
+      {label}
     </button>
   )
 }
 
-function DocumentMiniCard({
-  document,
-  customer,
+function HomeListRow({
+  icon: Icon,
+  label,
+  meta,
   onOpen,
+  status,
+  tone,
 }: {
-  document: BusinessDocument
-  customer?: Customer
+  icon: typeof FileText
+  label: string
+  meta: string
   onOpen: () => void
+  status: string
+  tone: 'amber' | 'red'
+}) {
+  const toneClass =
+    tone === 'red'
+      ? 'bg-red-50 text-red-700'
+      : 'bg-amber-50 text-amber-700'
+
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center gap-4 p-4 text-left transition hover:bg-slate-50"
+      onClick={onOpen}
+    >
+      <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-lg ${toneClass}`}>
+        <Icon className="h-6 w-6" aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block font-bold text-slate-950">{label}</span>
+        <span className="block truncate text-sm text-slate-500">{meta}</span>
+      </span>
+      <span className={`hidden rounded-md px-3 py-1 text-sm font-bold sm:inline-flex ${toneClass}`}>{status}</span>
+      <span className="text-xl text-slate-400">&gt;</span>
+    </button>
+  )
+}
+
+function HomeActivityRow({
+  icon: Icon,
+  label,
+  meta,
+  onOpen,
+  time,
+  tone,
+}: {
+  icon: typeof FileText
+  label: string
+  meta: string
+  onOpen: () => void
+  time: string
+  tone: string
 }) {
   return (
     <button
       type="button"
-      className="rounded-lg border border-slate-200 bg-white p-4 text-left transition hover:border-brand-100 hover:bg-brand-50/30"
+      className="flex w-full items-center gap-4 p-4 text-left transition hover:bg-slate-50"
       onClick={onOpen}
     >
-      <div className="mb-3 flex items-start justify-between gap-3">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            {DOCUMENT_LABEL[document.type]}
-          </p>
-          <p className="mt-1 font-bold text-slate-950">{document.number}</p>
-        </div>
-        <StatusBadge status={document.status} />
-      </div>
-      <p className="truncate text-sm text-slate-500">{customer?.name || document.manualPayerName || 'Pelanggan'}</p>
-      <p className="mt-3 text-lg font-bold text-brand-700">{formatRupiah(document.grandTotal)}</p>
+      <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-lg ${tone}`}>
+        <Icon className="h-6 w-6" aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block font-bold text-slate-950">{label}</span>
+        <span className="block truncate text-sm text-slate-500">{meta}</span>
+      </span>
+      <span className="hidden text-sm font-semibold text-slate-500 sm:inline">{time}</span>
+      <span className="text-xl text-slate-400">&gt;</span>
     </button>
+  )
+}
+
+function ReportFollowUpLine({
+  icon: Icon,
+  label,
+  tone,
+  value,
+}: {
+  icon: typeof FileText
+  label: string
+  tone: 'amber' | 'brand' | 'red'
+  value: number
+}) {
+  const toneClass = {
+    amber: 'border-amber-100 bg-amber-50 text-amber-700',
+    brand: 'border-brand-100 bg-brand-50 text-brand-700',
+    red: 'border-red-100 bg-red-50 text-red-700',
+  }[tone]
+
+  return (
+    <div className={`flex items-center justify-between gap-3 rounded-lg border p-3 ${toneClass}`}>
+      <span className="flex items-center gap-2 font-bold">
+        <Icon className="h-5 w-5" aria-hidden="true" />
+        {label}
+      </span>
+      <span className="text-xl font-bold tracking-normal">{formatPlainNumber(value)}</span>
+    </div>
   )
 }
 
@@ -1220,26 +1415,83 @@ function DocumentsScreen({
   const [filter, setFilter] = useState<'all' | DocumentType | 'due' | 'unpaid' | 'paid' | 'archived'>('all')
   const [status, setStatus] = useState<'all' | DocumentStatus>('all')
 
+  const activeDocuments = documents.filter((document) => !document.archivedAt)
+  const documentStats = [
+    {
+      icon: FileText,
+      label: 'Semua',
+      tone: 'bg-brand-50 text-brand-700',
+      value: activeDocuments.length,
+    },
+    {
+      icon: FileText,
+      label: 'Penawaran',
+      tone: 'bg-blue-50 text-blue-700',
+      value: activeDocuments.filter((document) => document.type === 'quote').length,
+    },
+    {
+      icon: CreditCard,
+      label: 'Invoice',
+      tone: 'bg-violet-50 text-violet-700',
+      value: activeDocuments.filter((document) => document.type === 'invoice').length,
+    },
+    {
+      icon: Receipt,
+      label: 'Kwitansi',
+      tone: 'bg-orange-50 text-orange-700',
+      value: activeDocuments.filter((document) => document.type === 'receipt').length,
+    },
+  ]
+  const statusFilterOptions =
+    filter === 'quote' || filter === 'invoice' || filter === 'receipt'
+      ? getStatusOptions(filter, status === 'all' ? STATUS_OPTIONS[filter][0] : status)
+      : filter === 'due' || filter === 'unpaid' || filter === 'paid'
+        ? getStatusOptions('invoice', status === 'all' ? 'unpaid' : status)
+        : (Object.keys(STATUS_LABEL) as DocumentStatus[])
+  const normalizedQuery = query.trim().toLowerCase()
+  const emptyActionType: DocumentType =
+    filter === 'quote' || filter === 'receipt' ? filter : filter === 'all' ? 'quote' : 'invoice'
   const filteredDocuments = documents.filter((document) => {
     if (filter === 'archived' && !document.archivedAt) return false
     if (filter !== 'archived' && document.archivedAt) return false
 
     const customer = customers.get(document.customerId)
-    const searchable = [document.number, DOCUMENT_LABEL[document.type], customer?.name, document.manualPayerName]
+    const searchable = [
+      document.number,
+      DOCUMENT_LABEL[document.type],
+      STATUS_LABEL[document.status],
+      customer?.name,
+      customer?.companyName,
+      customer?.phone,
+      document.manualPayerName,
+    ]
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
-    const matchesQuery = searchable.includes(query.toLowerCase())
+    const matchesQuery = searchable.includes(normalizedQuery)
     const matchesStatus = status === 'all' || document.status === status
     const matchesFilter =
       filter === 'all' ||
       document.type === filter ||
-      (filter === 'due' && document.type === 'invoice' && document.dueDate <= todayISO() && document.remainingAmount > 0) ||
+      (filter === 'due' &&
+        document.type === 'invoice' &&
+        Boolean(document.dueDate) &&
+        document.dueDate <= todayISO() &&
+        document.remainingAmount > 0) ||
       (filter === 'unpaid' && document.type === 'invoice' && document.remainingAmount > 0) ||
       (filter === 'paid' && document.type === 'invoice' && document.remainingAmount === 0) ||
-      filter === 'archived'
+      (filter === 'archived' && Boolean(document.archivedAt))
 
     return matchesQuery && matchesStatus && matchesFilter
+  }).sort((first, second) => {
+    if (filter === 'due' || filter === 'unpaid') {
+      const firstDue = first.dueDate || '9999-12-31'
+      const secondDue = second.dueDate || '9999-12-31'
+      const dueCompare = firstDue.localeCompare(secondDue)
+      if (dueCompare !== 0) return dueCompare
+    }
+
+    return (second.updatedAt || second.createdAt).localeCompare(first.updatedAt || first.createdAt)
   })
 
   const exportCsv = async () => {
@@ -1258,7 +1510,7 @@ function DocumentsScreen({
     { id: 'quote', label: 'Penawaran' },
     { id: 'invoice', label: 'Invoice' },
     { id: 'receipt', label: 'Kwitansi' },
-    { id: 'due', label: 'Jatuh Tempo' },
+    { id: 'due', label: 'Lewat Tempo' },
     { id: 'unpaid', label: 'Belum Lunas' },
     { id: 'paid', label: 'Lunas' },
     { id: 'archived', label: 'Arsip' },
@@ -1266,8 +1518,15 @@ function DocumentsScreen({
 
   return (
     <div className="space-y-5">
+      <div className="flex justify-end">
+        <button type="button" className="btn btn-primary w-full sm:w-auto" onClick={() => onCreate('quote')}>
+          <Plus className="h-4 w-4" aria-hidden="true" />
+          Buat Dokumen
+        </button>
+      </div>
+
       <section className="panel p-4">
-        <div className="grid gap-3 lg:grid-cols-[1fr_220px_auto_auto]">
+        <div className="grid gap-3 lg:grid-cols-[1fr_220px]">
           <label className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
@@ -1277,31 +1536,59 @@ function DocumentsScreen({
               onChange={(event) => setQuery(event.target.value)}
             />
           </label>
-          <select
-            className="field"
-            value={status}
-            onChange={(event) => setStatus(event.target.value as typeof status)}
-          >
-            <option value="all">Semua status</option>
-            {Object.entries(STATUS_LABEL).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-          <button type="button" className="btn btn-primary" onClick={() => onCreate('quote')}>
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            Buat Dokumen
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!filteredDocuments.length}
-            onClick={() => void exportCsv()}
-          >
-            <Download className="h-4 w-4" aria-hidden="true" />
-            CSV
-          </button>
+          <label className="relative">
+            <ListFilter className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <select
+              className="field pl-9 font-semibold"
+              value={status}
+              onChange={(event) => setStatus(event.target.value as typeof status)}
+            >
+              <option value="all">Semua status</option>
+              {statusFilterOptions.map((key) => (
+                <option key={key} value={key}>
+                  {STATUS_LABEL[key]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-3 xl:grid-cols-4">
+          {documentStats.map((item) => {
+            const Icon = item.icon
+            return (
+              <button
+                key={item.label}
+                type="button"
+                className="rounded-lg border border-slate-200 bg-white p-3 text-left transition hover:border-brand-200 hover:bg-brand-50/30 sm:p-4"
+                onClick={() => {
+                  setFilter(
+                    item.label === 'Penawaran'
+                      ? 'quote'
+                      : item.label === 'Invoice'
+                        ? 'invoice'
+                        : item.label === 'Kwitansi'
+                          ? 'receipt'
+                          : 'all',
+                  )
+                  setStatus('all')
+                }}
+              >
+                <div className="flex items-center gap-3">
+                  <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg sm:h-12 sm:w-12 ${item.tone}`}>
+                    <Icon className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-xs font-bold text-slate-600 sm:text-sm">{item.label}</span>
+                    <span className="mt-1 block text-xl font-bold text-slate-950 sm:text-2xl">
+                      {formatPlainNumber(item.value)}
+                    </span>
+                    <span className="text-xs text-slate-500 sm:text-sm">Dokumen</span>
+                  </span>
+                </div>
+              </button>
+            )
+          })}
         </div>
 
         <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
@@ -1312,12 +1599,37 @@ function DocumentsScreen({
               className={`shrink-0 rounded-full px-3 py-1.5 text-sm font-semibold ${
                 filter === item.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'
               }`}
-              onClick={() => setFilter(item.id)}
+              onClick={() => {
+                setFilter(item.id)
+                setStatus('all')
+              }}
             >
               {item.label}
             </button>
           ))}
         </div>
+        <p className="mt-3 text-sm text-slate-500">
+          {formatPlainNumber(filteredDocuments.length)} dokumen ditampilkan, urutan paling baru atau paling perlu
+          ditindaklanjuti.
+        </p>
+      </section>
+
+      <section className="panel flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-lg font-bold tracking-normal">Daftar Dokumen</h2>
+          <p className="text-sm text-slate-500">
+            {formatPlainNumber(filteredDocuments.length)} dokumen siap dibuka, diedit, atau dibagikan.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={!filteredDocuments.length}
+          onClick={() => void exportCsv()}
+        >
+          <Download className="h-4 w-4" aria-hidden="true" />
+          Export CSV
+        </button>
       </section>
 
       {filteredDocuments.length ? (
@@ -1341,8 +1653,8 @@ function DocumentsScreen({
           icon={ListFilter}
           title="Tidak ada dokumen yang cocok"
           description="Ubah filter atau buat dokumen baru untuk mulai mencatat administrasi usaha."
-          actionLabel="Buat Invoice"
-          onAction={() => onCreate('invoice')}
+          actionLabel={`Buat ${DOCUMENT_LABEL[emptyActionType]}`}
+          onAction={() => onCreate(emptyActionType)}
         />
       )}
     </div>
@@ -1368,14 +1680,28 @@ function DocumentRow({
   onOpen: () => void
   onPayment: () => void
 }) {
+  const iconTone =
+    document.type === 'quote'
+      ? 'bg-blue-50 text-blue-700'
+      : document.type === 'invoice'
+        ? 'bg-violet-50 text-violet-700'
+        : 'bg-orange-50 text-orange-700'
+  const RowIcon = document.type === 'invoice' ? CreditCard : document.type === 'receipt' ? Receipt : FileText
+
   return (
-    <article className="panel p-4">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        <button type="button" className="min-w-0 flex-1 text-left" onClick={onOpen}>
+    <article className="panel overflow-hidden p-0">
+      <div className="grid gap-3 p-4 md:grid-cols-[auto_auto_minmax(0,1fr)_minmax(160px,auto)_auto] md:items-center">
+        <span className="hidden h-5 w-5 rounded border border-slate-300 bg-white md:block" aria-hidden="true" />
+        <button
+          type="button"
+          className={`flex h-14 w-14 items-center justify-center rounded-lg ${iconTone}`}
+          onClick={onOpen}
+        >
+          <RowIcon className="h-7 w-7" aria-hidden="true" />
+        </button>
+        <button type="button" className="min-w-0 text-left" onClick={onOpen}>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wide text-slate-500">
-              {DOCUMENT_LABEL[document.type]}
-            </span>
+            <h3 className="text-lg font-bold tracking-normal text-slate-950">{document.number}</h3>
             <StatusBadge status={document.status} />
             {document.archivedAt ? (
               <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 ring-1 ring-slate-200">
@@ -1383,49 +1709,49 @@ function DocumentRow({
               </span>
             ) : null}
           </div>
-          <h3 className="mt-2 text-lg font-bold tracking-normal text-slate-950">{document.number}</h3>
           <p className="mt-1 truncate text-sm text-slate-500">
             {customer?.name || document.manualPayerName || 'Pelanggan'} - {formatDate(document.date)}
           </p>
+          {document.type === 'invoice' ? (
+            <p className="mt-1 text-xs text-slate-500">
+              Terbayar {formatRupiah(payments.reduce((total, payment) => total + payment.amount, 0))} - Sisa{' '}
+              {formatRupiah(document.remainingAmount)}
+            </p>
+          ) : null}
         </button>
-
-        <div className="grid gap-2 sm:grid-cols-[1fr_auto] lg:min-w-[520px] lg:grid-cols-[1fr_auto]">
-          <div className="rounded-lg bg-slate-50 p-3">
-            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Total</p>
-            <p className="mt-1 text-xl font-bold text-brand-700">{formatRupiah(document.grandTotal)}</p>
-            {document.type === 'invoice' ? (
-              <p className="mt-1 text-xs text-slate-500">
-                Terbayar {formatRupiah(payments.reduce((total, payment) => total + payment.amount, 0))} - Sisa{' '}
-                {formatRupiah(document.remainingAmount)}
-              </p>
-            ) : null}
-          </div>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <button type="button" className="icon-btn" title="Lihat detail" onClick={onOpen}>
-              <FileText className="h-4 w-4" aria-hidden="true" />
-            </button>
-            <button type="button" className="icon-btn" title="Edit" onClick={onEdit}>
-              <Edit3 className="h-4 w-4" aria-hidden="true" />
-            </button>
-            <button type="button" className="icon-btn" title="Duplikat" onClick={onDuplicate}>
-              <Copy className="h-4 w-4" aria-hidden="true" />
-            </button>
-            {document.type === 'quote' && document.status !== 'converted' && !document.archivedAt ? (
-              <button type="button" className="btn btn-secondary" onClick={onConvert}>
-                Jadi Invoice
-              </button>
-            ) : null}
-            {document.type === 'invoice' &&
-            document.status !== 'paid' &&
-            document.status !== 'cancelled' &&
-            !document.archivedAt ? (
-              <button type="button" className="btn btn-primary" onClick={onPayment}>
-                <Wallet className="h-4 w-4" aria-hidden="true" />
-                Bayar
-              </button>
-            ) : null}
-          </div>
-        </div>
+        <button type="button" className="text-left md:text-right" onClick={onOpen}>
+          <span className="block text-sm font-semibold text-slate-500">{DOCUMENT_LABEL[document.type]}</span>
+          <span className="mt-1 block text-2xl font-bold tracking-normal text-brand-700">
+            {formatRupiah(document.grandTotal)}
+          </span>
+        </button>
+        <button type="button" className="hidden text-2xl text-slate-400 md:block" onClick={onOpen}>
+          &gt;
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 px-4 py-3">
+        <button type="button" className="btn btn-secondary" onClick={onEdit}>
+          <Edit3 className="h-4 w-4" aria-hidden="true" />
+          Edit
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={onDuplicate}>
+          <Copy className="h-4 w-4" aria-hidden="true" />
+          Duplikat
+        </button>
+        {document.type === 'quote' && document.status !== 'converted' && !document.archivedAt ? (
+          <button type="button" className="btn btn-secondary" onClick={onConvert}>
+            Jadi Invoice
+          </button>
+        ) : null}
+        {document.type === 'invoice' &&
+        document.status !== 'paid' &&
+        document.status !== 'cancelled' &&
+        !document.archivedAt ? (
+          <button type="button" className="btn btn-primary" onClick={onPayment}>
+            <Wallet className="h-4 w-4" aria-hidden="true" />
+            Bayar
+          </button>
+        ) : null}
       </div>
     </article>
   )
@@ -1488,10 +1814,10 @@ function CustomersScreen({
   const [editingItemId, setEditingItemId] = useState<string | undefined>()
   const [query, setQuery] = useState('')
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | undefined>()
-
-  const filteredCustomers = customers.filter((customer) =>
-    [customer.name, customer.companyName, customer.phone].join(' ').toLowerCase().includes(query.toLowerCase()),
-  )
+  const [customerSection, setCustomerSection] = useState<'customers' | 'items'>('customers')
+  const [customerFilter, setCustomerFilter] = useState<'all' | 'active' | 'inactive' | 'top'>('all')
+  const [showCustomerForm, setShowCustomerForm] = useState(false)
+  const [showItemForm, setShowItemForm] = useState(false)
 
   const submitCustomer = async (event: FormEvent) => {
     event.preventDefault()
@@ -1500,6 +1826,7 @@ function CustomersScreen({
     setSelectedCustomerId(savedCustomer.id)
     setCustomerForm(emptyCustomerForm)
     setEditingCustomerId(undefined)
+    setShowCustomerForm(false)
   }
 
   const submitItem = async (event: FormEvent) => {
@@ -1508,11 +1835,73 @@ function CustomersScreen({
     await saveCatalogItem(itemForm, editingItemId)
     setItemForm(emptyItemForm)
     setEditingItemId(undefined)
+    setShowItemForm(false)
   }
 
   const selectedCustomer = customers.find((customer) => customer.id === selectedCustomerId)
+  const customersWithDocuments = customers.filter((customer) =>
+    documents.some((document) => document.customerId === customer.id),
+  )
+  const topCustomerCount = customers.filter((customer) => {
+    const customerDocuments = documents.filter((document) => document.customerId === customer.id)
+    return customerDocuments.reduce((total, document) => total + document.grandTotal, 0) > 0
+  }).length
+  const filteredCustomers = customers.filter((customer) => {
+    const customerDocuments = documents.filter((document) => document.customerId === customer.id)
+    const hasTransactions = customerDocuments.length > 0
+    const hasValue = customerDocuments.reduce((total, document) => total + document.grandTotal, 0) > 0
+    const matchesQuery = [customer.name, customer.companyName, customer.phone, customer.email]
+      .join(' ')
+      .toLowerCase()
+      .includes(query.toLowerCase())
+    const matchesFilter =
+      customerFilter === 'all' ||
+      (customerFilter === 'active' && hasTransactions) ||
+      (customerFilter === 'inactive' && !hasTransactions) ||
+      (customerFilter === 'top' && hasValue)
+
+    return matchesQuery && matchesFilter
+  })
+  const customerFilterItems: Array<{ id: typeof customerFilter; label: string }> = [
+    { id: 'all', label: 'Semua' },
+    { id: 'active', label: 'Aktif' },
+    { id: 'inactive', label: 'Belum Ada Transaksi' },
+    { id: 'top', label: 'Pelanggan Utama' },
+  ]
+  const customerStats = [
+    {
+      icon: Users,
+      label: 'Total Pelanggan',
+      tone: 'bg-brand-50 text-brand-700',
+      value: customers.length,
+      detail: 'Semua waktu',
+    },
+    {
+      icon: Building2,
+      label: 'Pelanggan Aktif',
+      tone: 'bg-blue-50 text-blue-700',
+      value: customersWithDocuments.length,
+      detail: 'Memiliki transaksi',
+    },
+    {
+      icon: FileText,
+      label: 'Belum Ada Transaksi',
+      tone: 'bg-violet-50 text-violet-700',
+      value: customers.length - customersWithDocuments.length,
+      detail: 'Belum pernah order',
+    },
+    {
+      icon: Crown,
+      label: 'Pelanggan Utama',
+      tone: 'bg-amber-50 text-amber-700',
+      value: topCustomerCount,
+      detail: 'Punya nilai transaksi',
+    },
+  ]
 
   const editCustomer = (customer: Customer) => {
+    setCustomerSection('customers')
+    setShowCustomerForm(true)
     setEditingCustomerId(customer.id)
     setSelectedCustomerId(customer.id)
     setCustomerForm({
@@ -1522,6 +1911,19 @@ function CustomersScreen({
       email: customer.email,
       address: customer.address,
       notes: customer.notes,
+    })
+  }
+
+  const editItem = (item: CatalogItem) => {
+    setCustomerSection('items')
+    setShowItemForm(true)
+    setEditingItemId(item.id)
+    setItemForm({
+      name: item.name,
+      type: item.type,
+      unit: item.unit,
+      defaultPrice: item.defaultPrice,
+      description: item.description,
     })
   }
 
@@ -1537,210 +1939,403 @@ function CustomersScreen({
   }
 
   return (
-    <div className="grid gap-5 xl:grid-cols-[1.1fr_0.9fr]">
-      <section className="space-y-5">
-        <form className="panel space-y-4 p-5" onSubmit={(event) => void submitCustomer(event)}>
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-bold tracking-normal">
-                {editingCustomerId ? 'Edit Pelanggan' : 'Tambah Pelanggan'}
-              </h2>
-              <p className="text-sm text-slate-500">Data ini dipakai otomatis saat membuat dokumen.</p>
-            </div>
-            {editingCustomerId ? (
-              <button
-                type="button"
-                className="icon-btn"
-                title="Batal edit"
-                onClick={() => {
-                  setEditingCustomerId(undefined)
-                  setCustomerForm(emptyCustomerForm)
-                }}
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <TextField label="Nama pelanggan" required value={customerForm.name} onChange={(value) => setCustomerForm({ ...customerForm, name: value })} />
-            <TextField label="Nama usaha" value={customerForm.companyName} onChange={(value) => setCustomerForm({ ...customerForm, companyName: value })} />
-            <TextField label="Nomor WhatsApp" value={customerForm.phone} onChange={(value) => setCustomerForm({ ...customerForm, phone: value })} />
-            <TextField label="Email" type="email" value={customerForm.email} onChange={(value) => setCustomerForm({ ...customerForm, email: value })} />
-            <label className="sm:col-span-2">
-              <span className="label">Alamat</span>
-              <textarea className="field min-h-20" value={customerForm.address} onChange={(event) => setCustomerForm({ ...customerForm, address: event.target.value })} />
-            </label>
-            <label className="sm:col-span-2">
-              <span className="label">Catatan</span>
-              <textarea className="field min-h-20" value={customerForm.notes} onChange={(event) => setCustomerForm({ ...customerForm, notes: event.target.value })} />
-            </label>
-          </div>
-          <button type="submit" className="btn btn-primary">
-            <Save className="h-4 w-4" aria-hidden="true" />
-            Simpan Pelanggan
-          </button>
-        </form>
-
-        {selectedCustomer ? (
-          <CustomerDetailPanel
-            customer={selectedCustomer}
-            documents={documents.filter((document) => document.customerId === selectedCustomer.id)}
-            onClose={() => setSelectedCustomerId(undefined)}
-            onEdit={() => editCustomer(selectedCustomer)}
-            onOpenDocument={onOpenDocument}
-          />
-        ) : null}
-
-        <section className="panel p-5">
-          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <h2 className="text-lg font-bold tracking-normal">Daftar Pelanggan</h2>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <label className="relative sm:w-72">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <input className="field pl-9" placeholder="Cari pelanggan" value={query} onChange={(event) => setQuery(event.target.value)} />
-              </label>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={!filteredCustomers.length}
-                onClick={() => void exportCustomersCsv()}
-              >
-                <Download className="h-4 w-4" aria-hidden="true" />
-                CSV
-              </button>
-            </div>
-          </div>
-          {filteredCustomers.length ? (
-            <div className="space-y-3">
-              {filteredCustomers.map((customer) => {
-                const customerDocuments = documents.filter((document) => document.customerId === customer.id)
-                const invoiceBalance = customerDocuments
-                  .filter((document) => document.type === 'invoice')
-                  .reduce((total, document) => total + document.remainingAmount, 0)
-
-                return (
-                  <article key={customer.id} className="rounded-lg border border-slate-200 p-4">
-                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                      <div>
-                        <h3 className="font-bold text-slate-950">{customer.name}</h3>
-                        <p className="mt-1 text-sm text-slate-500">
-                          {[customer.companyName, customer.phone].filter(Boolean).join(' - ') || 'Kontak belum lengkap'}
-                        </p>
-                        <p className="mt-2 text-sm text-slate-500">
-                          {customerDocuments.length} dokumen - Piutang {formatRupiah(invoiceBalance)}
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={() => setSelectedCustomerId(customer.id)}
-                        >
-                          <FileText className="h-4 w-4" aria-hidden="true" />
-                          Detail
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={() => editCustomer(customer)}
-                        >
-                          <Edit3 className="h-4 w-4" aria-hidden="true" />
-                          Edit
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                )
-              })}
-            </div>
-          ) : (
-            <EmptyState icon={Users} title="Belum ada pelanggan" description="Tambah pelanggan agar dokumen berikutnya bisa dibuat lebih cepat." />
-          )}
-        </section>
+    <div className="space-y-5">
+      <section className="flex flex-wrap justify-end gap-2">
+        <button
+          type="button"
+          className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-full px-4 py-2 text-sm font-bold transition ${
+            customerSection === 'customers'
+              ? 'bg-brand-600 text-white shadow-sm'
+              : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50 hover:text-slate-900'
+          }`}
+          onClick={() => setCustomerSection('customers')}
+        >
+          <Users className="h-4 w-4" aria-hidden="true" />
+          Pelanggan ({formatPlainNumber(customers.length)})
+        </button>
+        <button
+          type="button"
+          className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-full px-4 py-2 text-sm font-bold transition ${
+            customerSection === 'items'
+              ? 'bg-brand-600 text-white shadow-sm'
+              : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50 hover:text-slate-900'
+          }`}
+          onClick={() => setCustomerSection('items')}
+        >
+          <PackagePlus className="h-4 w-4" aria-hidden="true" />
+          Item ({formatPlainNumber(items.length)})
+        </button>
       </section>
 
-      <section className="space-y-5">
-        <form className="panel space-y-4 p-5" onSubmit={(event) => void submitItem(event)}>
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-bold tracking-normal">{editingItemId ? 'Edit Item' : 'Tambah Item'}</h2>
-              <p className="text-sm text-slate-500">Simpan barang atau jasa yang sering dipakai.</p>
+      {customerSection === 'customers' ? (
+        <section className="space-y-5">
+          <section className="panel p-5">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h2 className="text-lg font-bold tracking-normal">Pelanggan</h2>
+                <p className="text-sm text-slate-500">Simpan kontak agar quote, invoice, dan reminder lebih cepat.</p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <label className="relative sm:w-72">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                  <input
+                    className="field pl-9"
+                    placeholder="Cari pelanggan"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setEditingCustomerId(undefined)
+                    setCustomerForm(emptyCustomerForm)
+                    setShowCustomerForm(true)
+                  }}
+                >
+                  <UserPlus className="h-4 w-4" aria-hidden="true" />
+                  Tambah
+                </button>
+              </div>
             </div>
-            {editingItemId ? (
+          </section>
+
+          <section className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+            {customerStats.map((item) => {
+              const Icon = item.icon
+              return (
+                <div key={item.label} className="panel p-3 sm:p-4">
+                  <div className="flex items-start gap-3 sm:items-center sm:gap-4">
+                    <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${item.tone}`}>
+                      <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-600 sm:text-sm">{item.label}</p>
+                      <p className="mt-1 text-xl font-bold tracking-normal text-slate-950 sm:mt-2 sm:text-2xl">
+                        {formatPlainNumber(item.value)}
+                      </p>
+                      <p className="mt-1 text-xs font-semibold text-slate-400">{item.detail}</p>
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </section>
+
+          <section className="panel flex flex-col gap-3 p-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex gap-2 overflow-x-auto pb-1 lg:pb-0">
+              {customerFilterItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold ${
+                    customerFilter === item.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'
+                  }`}
+                  onClick={() => setCustomerFilter(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary w-full lg:w-auto"
+              disabled={!filteredCustomers.length}
+              onClick={() => void exportCustomersCsv()}
+            >
+              <Download className="h-4 w-4" aria-hidden="true" />
+              Export CSV
+            </button>
+          </section>
+
+          {showCustomerForm ? (
+            <form className="panel space-y-4 p-5" onSubmit={(event) => void submitCustomer(event)}>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold tracking-normal">
+                    {editingCustomerId ? 'Edit Pelanggan' : 'Tambah Pelanggan'}
+                  </h2>
+                  <p className="text-sm text-slate-500">Data ini dipakai otomatis saat membuat dokumen.</p>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Tutup form"
+                  onClick={() => {
+                    setEditingCustomerId(undefined)
+                    setCustomerForm(emptyCustomerForm)
+                    setShowCustomerForm(false)
+                  }}
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <TextField
+                  label="Nama pelanggan"
+                  required
+                  value={customerForm.name}
+                  onChange={(value) => setCustomerForm({ ...customerForm, name: value })}
+                />
+                <TextField
+                  label="Nama usaha"
+                  value={customerForm.companyName}
+                  onChange={(value) => setCustomerForm({ ...customerForm, companyName: value })}
+                />
+                <TextField
+                  label="Nomor WhatsApp"
+                  value={customerForm.phone}
+                  onChange={(value) => setCustomerForm({ ...customerForm, phone: value })}
+                />
+                <TextField
+                  label="Email"
+                  type="email"
+                  value={customerForm.email}
+                  onChange={(value) => setCustomerForm({ ...customerForm, email: value })}
+                />
+                <label className="sm:col-span-2">
+                  <span className="label">Alamat</span>
+                  <textarea
+                    className="field min-h-20"
+                    value={customerForm.address}
+                    onChange={(event) => setCustomerForm({ ...customerForm, address: event.target.value })}
+                  />
+                </label>
+                <label className="sm:col-span-2">
+                  <span className="label">Catatan</span>
+                  <textarea
+                    className="field min-h-20"
+                    value={customerForm.notes}
+                    onChange={(event) => setCustomerForm({ ...customerForm, notes: event.target.value })}
+                  />
+                </label>
+              </div>
+              <button type="submit" className="btn btn-primary">
+                <Save className="h-4 w-4" aria-hidden="true" />
+                Simpan Pelanggan
+              </button>
+            </form>
+          ) : null}
+
+          {selectedCustomer ? (
+            <CustomerDetailPanel
+              customer={selectedCustomer}
+              documents={documents.filter((document) => document.customerId === selectedCustomer.id)}
+              onClose={() => setSelectedCustomerId(undefined)}
+              onEdit={() => editCustomer(selectedCustomer)}
+              onOpenDocument={onOpenDocument}
+            />
+          ) : null}
+
+          <section className="panel p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold tracking-normal">Daftar Pelanggan</h2>
+              <span className="rounded-full bg-brand-50 px-3 py-1 text-sm font-bold text-brand-700">
+                {formatPlainNumber(filteredCustomers.length)} tampil
+              </span>
+            </div>
+            {filteredCustomers.length ? (
+              <div className="overflow-hidden rounded-lg border border-slate-200">
+                {filteredCustomers.map((customer) => {
+                  const customerDocuments = documents.filter((document) => document.customerId === customer.id)
+                  const invoiceBalance = customerDocuments
+                    .filter((document) => document.type === 'invoice')
+                    .reduce((total, document) => total + document.remainingAmount, 0)
+                  const isActive = customerDocuments.length > 0
+
+                  return (
+                    <article key={customer.id} className="border-b border-slate-100 last:border-b-0">
+                      <div className="grid gap-4 p-4 md:grid-cols-[auto_minmax(0,1fr)_minmax(220px,auto)_auto] md:items-center">
+                        <button
+                          type="button"
+                          className="flex h-14 w-14 items-center justify-center rounded-lg bg-brand-50 text-brand-700"
+                          onClick={() => setSelectedCustomerId(customer.id)}
+                        >
+                          <Building2 className="h-7 w-7" aria-hidden="true" />
+                        </button>
+                        <button type="button" className="min-w-0 text-left" onClick={() => setSelectedCustomerId(customer.id)}>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-bold text-slate-950">{customer.name}</h3>
+                            <span
+                              className={`rounded-full px-2.5 py-1 text-xs font-bold ${
+                                isActive ? 'bg-brand-50 text-brand-700' : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {isActive ? 'Aktif' : 'Belum Ada Transaksi'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-sm text-slate-500">{customer.companyName || 'Pelanggan'}</p>
+                          <p className="mt-1 text-xs font-semibold text-slate-400">
+                            {customerDocuments.length} dokumen - Piutang {formatRupiah(invoiceBalance)}
+                          </p>
+                        </button>
+                        <div className="space-y-2 text-sm text-slate-600">
+                          <p className="flex items-center gap-2">
+                            <MessageCircle className="h-4 w-4 text-brand-700" aria-hidden="true" />
+                            {customer.phone || 'WhatsApp belum diisi'}
+                          </p>
+                          <p className="flex items-center gap-2">
+                            <FileText className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                            {customer.email || 'Email belum diisi'}
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          <button type="button" className="icon-btn" title="Edit pelanggan" onClick={() => editCustomer(customer)}>
+                            <Edit3 className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="text-2xl text-slate-400"
+                            onClick={() => setSelectedCustomerId(customer.id)}
+                          >
+                            &gt;
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            ) : (
+              <EmptyState
+                icon={Users}
+                title={query || customerFilter !== 'all' ? 'Tidak ada pelanggan yang cocok' : 'Belum ada pelanggan'}
+                description={
+                  query || customerFilter !== 'all'
+                    ? 'Ubah pencarian atau filter untuk melihat pelanggan lain.'
+                    : 'Tambah pelanggan agar dokumen berikutnya bisa dibuat lebih cepat.'
+                }
+                actionLabel="Tambah Pelanggan"
+                onAction={() => setShowCustomerForm(true)}
+              />
+            )}
+          </section>
+        </section>
+      ) : (
+        <section className="space-y-5">
+          <section className="panel p-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-lg font-bold tracking-normal">Item Barang & Jasa</h2>
+                <p className="text-sm text-slate-500">Simpan item yang sering dipakai agar input dokumen lebih cepat.</p>
+              </div>
               <button
                 type="button"
-                className="icon-btn"
-                title="Batal edit"
+                className="btn btn-primary"
                 onClick={() => {
                   setEditingItemId(undefined)
                   setItemForm(emptyItemForm)
+                  setShowItemForm(true)
                 }}
               >
-                <X className="h-4 w-4" aria-hidden="true" />
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                Tambah Item
               </button>
-            ) : null}
-          </div>
-          <TextField label="Nama item" required value={itemForm.name} onChange={(value) => setItemForm({ ...itemForm, name: value })} />
-          <div className="grid gap-3 sm:grid-cols-3">
-            <label>
-              <span className="label">Kategori</span>
-              <select className="field" value={itemForm.type} onChange={(event) => setItemForm({ ...itemForm, type: event.target.value as ItemType })}>
-                <option value="service">Jasa</option>
-                <option value="product">Barang</option>
-              </select>
-            </label>
-            <TextField label="Satuan" value={itemForm.unit} onChange={(value) => setItemForm({ ...itemForm, unit: value })} />
-            <NumberField label="Harga default" value={itemForm.defaultPrice} onChange={(value) => setItemForm({ ...itemForm, defaultPrice: value })} />
-          </div>
-          <label>
-            <span className="label">Deskripsi</span>
-            <textarea className="field min-h-20" value={itemForm.description} onChange={(event) => setItemForm({ ...itemForm, description: event.target.value })} />
-          </label>
-          <button type="submit" className="btn btn-primary">
-            <Save className="h-4 w-4" aria-hidden="true" />
-            Simpan Item
-          </button>
-        </form>
-
-        <section className="panel p-5">
-          <h2 className="mb-4 text-lg font-bold tracking-normal">Item Tersimpan</h2>
-          {items.length ? (
-            <div className="space-y-3">
-              {items.map((item) => (
-                <article key={item.id} className="rounded-lg border border-slate-200 p-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="font-bold">{item.name}</h3>
-                      <p className="mt-1 text-sm text-slate-500">
-                        {item.type === 'service' ? 'Jasa' : 'Barang'} - {item.unit} - {formatRupiah(item.defaultPrice)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      title="Edit item"
-                      onClick={() => {
-                        setEditingItemId(item.id)
-                        setItemForm({
-                          name: item.name,
-                          type: item.type,
-                          unit: item.unit,
-                          defaultPrice: item.defaultPrice,
-                          description: item.description,
-                        })
-                      }}
-                    >
-                      <Edit3 className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  </div>
-                </article>
-              ))}
             </div>
-          ) : (
-            <EmptyState icon={PackagePlus} title="Belum ada item" description="Tambahkan jasa atau barang yang sering muncul di penawaran dan invoice." />
-          )}
+          </section>
+
+          {showItemForm ? (
+            <form className="panel space-y-4 p-5" onSubmit={(event) => void submitItem(event)}>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold tracking-normal">{editingItemId ? 'Edit Item' : 'Tambah Item'}</h2>
+                  <p className="text-sm text-slate-500">Barang atau jasa ini bisa dipilih saat membuat dokumen.</p>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Tutup form"
+                  onClick={() => {
+                    setEditingItemId(undefined)
+                    setItemForm(emptyItemForm)
+                    setShowItemForm(false)
+                  }}
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <TextField
+                label="Nama item"
+                required
+                value={itemForm.name}
+                onChange={(value) => setItemForm({ ...itemForm, name: value })}
+              />
+              <div className="grid gap-3 sm:grid-cols-3">
+                <label>
+                  <span className="label">Kategori</span>
+                  <select
+                    className="field"
+                    value={itemForm.type}
+                    onChange={(event) => setItemForm({ ...itemForm, type: event.target.value as ItemType })}
+                  >
+                    <option value="service">Jasa</option>
+                    <option value="product">Barang</option>
+                  </select>
+                </label>
+                <TextField
+                  label="Satuan"
+                  value={itemForm.unit}
+                  onChange={(value) => setItemForm({ ...itemForm, unit: value })}
+                />
+                <NumberField
+                  label="Harga default"
+                  value={itemForm.defaultPrice}
+                  onChange={(value) => setItemForm({ ...itemForm, defaultPrice: value })}
+                />
+              </div>
+              <label>
+                <span className="label">Deskripsi</span>
+                <textarea
+                  className="field min-h-20"
+                  value={itemForm.description}
+                  onChange={(event) => setItemForm({ ...itemForm, description: event.target.value })}
+                />
+              </label>
+              <button type="submit" className="btn btn-primary">
+                <Save className="h-4 w-4" aria-hidden="true" />
+                Simpan Item
+              </button>
+            </form>
+          ) : null}
+
+          <section className="panel p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold tracking-normal">Item Tersimpan</h2>
+              <span className="rounded-full bg-brand-50 px-3 py-1 text-sm font-bold text-brand-700">
+                {formatPlainNumber(items.length)} item
+              </span>
+            </div>
+            {items.length ? (
+              <div className="space-y-3">
+                {items.map((item) => (
+                  <article key={item.id} className="rounded-lg border border-slate-200 p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="font-bold">{item.name}</h3>
+                        <p className="mt-1 text-sm text-slate-500">
+                          {item.type === 'service' ? 'Jasa' : 'Barang'} - {item.unit} - {formatRupiah(item.defaultPrice)}
+                        </p>
+                      </div>
+                      <button type="button" className="icon-btn" title="Edit item" onClick={() => editItem(item)}>
+                        <Edit3 className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                icon={PackagePlus}
+                title="Belum ada item"
+                description="Tambahkan jasa atau barang yang sering muncul di penawaran dan invoice."
+                actionLabel="Tambah Item"
+                onAction={() => setShowItemForm(true)}
+              />
+            )}
+          </section>
         </section>
-      </section>
+      )}
     </div>
   )
 }
@@ -1960,20 +2555,36 @@ function ReportsScreen({
   reminderLogs: ReminderLog[]
 }) {
   const today = todayISO()
+  const currentMonth = today.slice(0, 7)
+  const currentMonthLabel = new Date(`${currentMonth}-01T00:00:00`).toLocaleDateString('id-ID', {
+    month: 'long',
+    year: 'numeric',
+  })
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null)
   const [copiedQuoteId, setCopiedQuoteId] = useState<string | null>(null)
   const [reminderNotice, setReminderNotice] = useState('')
   const invoices = documents.filter((document) => document.type === 'invoice')
   const quotes = documents.filter((document) => document.type === 'quote')
   const unpaidInvoices = invoices.filter((document) => document.remainingAmount > 0 && document.status !== 'cancelled')
+  const overdueInvoices = unpaidInvoices.filter((document) => document.dueDate && document.dueDate < today)
   const reminderLeadDays = businessProfile.reminderLeadDays || 7
   const reminderInvoices = getReminderInvoices(documents, today, reminderLeadDays)
   const outstandingQuotes = getOutstandingQuotes(documents)
+  const totalInvoiced = invoices.reduce((sum, document) => sum + document.grandTotal, 0)
+  const totalPaid = payments.reduce((sum, payment) => sum + payment.amount, 0)
+  const totalOutstanding = unpaidInvoices.reduce((sum, document) => sum + document.remainingAmount, 0)
+  const collectionRate = totalInvoiced ? Math.min(100, Math.round((totalPaid / totalInvoiced) * 100)) : 0
   const latestReminderByDocument = new Map<string, ReminderLog>()
   reminderLogs.forEach((log) => {
-    if (!latestReminderByDocument.has(log.documentId)) {
+    const currentLatest = latestReminderByDocument.get(log.documentId)
+    if (!currentLatest || log.createdAt > currentLatest.createdAt) {
       latestReminderByDocument.set(log.documentId, log)
     }
+  })
+  const recentPayments = [...payments].sort((first, second) => {
+    const dateCompare = second.date.localeCompare(first.date)
+    if (dateCompare !== 0) return dateCompare
+    return (second.updatedAt || second.createdAt).localeCompare(first.updatedAt || first.createdAt)
   })
   const customerTotals = [...customers.values()]
     .map((customer) => ({
@@ -1986,12 +2597,59 @@ function ReportsScreen({
         .reduce((sum, document) => sum + document.remainingAmount, 0),
     }))
     .sort((a, b) => b.total - a.total)
+  const trendMonths = Array.from({ length: 6 }, (_, index) => {
+    const date = new Date(`${today.slice(0, 7)}-01T00:00:00`)
+    date.setMonth(date.getMonth() - (5 - index))
+    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+    return {
+      key,
+      label: date.toLocaleDateString('id-ID', { month: 'short' }),
+      paid: payments
+        .filter((payment) => payment.date.startsWith(key))
+        .reduce((sum, payment) => sum + payment.amount, 0),
+      invoiced: invoices
+        .filter((document) => document.date.startsWith(key))
+        .reduce((sum, document) => sum + document.grandTotal, 0),
+    }
+  })
+  const trendMax = Math.max(1, ...trendMonths.flatMap((item) => [item.paid, item.invoiced]))
+  const trendPath = trendMonths
+    .map((item, index) => {
+      const x = trendMonths.length === 1 ? 8 : 8 + (index * 84) / (trendMonths.length - 1)
+      const y = 88 - (item.paid / trendMax) * 70
+      return `${index === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`
+    })
+    .join(' ')
 
   const metrics = [
-    { label: 'Penawaran', value: quotes.length.toString(), amount: quotes.reduce((sum, doc) => sum + doc.grandTotal, 0) },
-    { label: 'Invoice', value: invoices.length.toString(), amount: invoices.reduce((sum, doc) => sum + doc.grandTotal, 0) },
-    { label: 'Pembayaran Masuk', value: payments.length.toString(), amount: payments.reduce((sum, payment) => sum + payment.amount, 0) },
-    { label: 'Belum Dibayar', value: unpaidInvoices.length.toString(), amount: unpaidInvoices.reduce((sum, doc) => sum + doc.remainingAmount, 0) },
+    {
+      amount: quotes.reduce((sum, doc) => sum + doc.grandTotal, 0),
+      icon: FileText,
+      label: 'Penawaran',
+      tone: 'bg-blue-50 text-blue-700',
+      value: quotes.length.toString(),
+    },
+    {
+      amount: totalInvoiced,
+      icon: CreditCard,
+      label: 'Invoice',
+      tone: 'bg-brand-50 text-brand-700',
+      value: invoices.length.toString(),
+    },
+    {
+      amount: totalPaid,
+      icon: Wallet,
+      label: 'Pembayaran',
+      tone: 'bg-emerald-50 text-emerald-700',
+      value: payments.length.toString(),
+    },
+    {
+      amount: totalOutstanding,
+      icon: Bell,
+      label: 'Piutang',
+      tone: 'bg-amber-50 text-amber-700',
+      value: unpaidInvoices.length.toString(),
+    },
   ]
   const outstandingQuoteTotal = outstandingQuotes.reduce((sum, document) => sum + document.grandTotal, 0)
 
@@ -2037,6 +2695,128 @@ function ReportsScreen({
 
   return (
     <div className="space-y-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
+        <span className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-600 shadow-sm">
+          <CalendarClock className="h-4 w-4 text-brand-700" aria-hidden="true" />
+          {currentMonthLabel}
+        </span>
+        <button type="button" className="btn btn-secondary" onClick={() => void exportReportCsv()}>
+          <Download className="h-4 w-4" aria-hidden="true" />
+          CSV Laporan
+        </button>
+      </div>
+
+      <section className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+        {metrics.map((metric) => {
+          const Icon = metric.icon
+          return (
+            <div key={metric.label} className="panel p-3 sm:p-4">
+              <div className="flex items-start gap-3 sm:items-center sm:gap-4">
+                <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${metric.tone}`}>
+                  <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-600 sm:text-sm">{metric.label}</p>
+                  <p className="mt-1 break-words text-xl font-bold tracking-normal text-slate-950 sm:text-2xl">
+                    {formatRupiah(metric.amount)}
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-slate-400">{metric.value} data tercatat</p>
+                </div>
+              </div>
+            </div>
+          )
+        })}
+      </section>
+
+      <section className="panel p-5">
+        <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-lg font-bold tracking-normal">Tren Pendapatan & Tagihan</h2>
+            <p className="text-sm text-slate-500">Perbandingan pembayaran masuk dan invoice 6 bulan terakhir.</p>
+          </div>
+          <div className="flex items-center gap-4 text-sm font-semibold text-slate-600">
+            <span className="flex items-center gap-2">
+              <span className="h-3 w-3 rounded-full bg-brand-600" />
+              Masuk
+            </span>
+            <span className="flex items-center gap-2">
+              <span className="h-3 w-3 rounded-full bg-blue-600" />
+              Tagihan
+            </span>
+          </div>
+        </div>
+        <div className="relative min-h-36 overflow-hidden rounded-lg bg-white pb-2 sm:min-h-64">
+          <div className="absolute inset-x-0 top-3 space-y-5 px-1 sm:top-4 sm:space-y-6">
+            {[0, 1, 2, 3].map((line) => (
+              <span key={line} className="block border-t border-slate-100" />
+            ))}
+          </div>
+          <svg className="pointer-events-none absolute inset-x-4 top-5 h-20 sm:top-7 sm:h-40" viewBox="0 0 100 100" preserveAspectRatio="none">
+            <path d={trendPath} fill="none" stroke="#059669" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+            {trendMonths.map((item, index) => {
+              const cx = trendMonths.length === 1 ? 8 : 8 + (index * 84) / (trendMonths.length - 1)
+              const cy = 88 - (item.paid / trendMax) * 70
+              return (
+                <circle
+                  key={item.key}
+                  cx={cx}
+                  cy={cy}
+                  fill="white"
+                  r="2.8"
+                  stroke="#059669"
+                  strokeWidth="2"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )
+            })}
+          </svg>
+          <div className="relative grid h-28 grid-cols-6 items-end gap-2 px-2 pt-6 sm:h-56 sm:gap-3 sm:px-4 sm:pt-12">
+            {trendMonths.map((item) => (
+              <div key={item.key} className="flex h-full flex-col items-center justify-end gap-2">
+                <div className="flex h-20 items-end gap-1 sm:h-40">
+                  <span
+                    className="w-3 rounded-t-md bg-brand-600 sm:w-5"
+                    style={{ height: `${Math.max(8, (item.paid / trendMax) * 100)}%` }}
+                    title={`Masuk ${formatRupiah(item.paid)}`}
+                  />
+                  <span
+                    className="w-3 rounded-t-md bg-blue-600 sm:w-5"
+                    style={{ height: `${Math.max(8, (item.invoiced / trendMax) * 100)}%` }}
+                    title={`Tagihan ${formatRupiah(item.invoiced)}`}
+                  />
+                </div>
+                <span className="text-xs font-semibold text-slate-500">{item.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="panel p-5">
+        <h2 className="mb-4 text-lg font-bold tracking-normal">Status Pembayaran</h2>
+        <div className="grid gap-5 lg:grid-cols-[auto_minmax(0,1fr)_minmax(220px,0.55fr)] lg:items-center">
+          <div className="flex h-28 w-28 items-center justify-center rounded-full bg-brand-50 ring-8 ring-slate-100">
+            <span className="text-3xl font-bold text-slate-950">{collectionRate}%</span>
+          </div>
+          <div>
+            <h2 className="text-xl font-bold tracking-normal">
+              {formatPlainNumber(invoices.length - unpaidInvoices.length)} dari {formatPlainNumber(invoices.length)} invoice sudah lunas
+            </h2>
+            <p className="mt-2 text-sm text-slate-500">
+              Pantau status pembayaran untuk menjaga arus kas tetap sehat.
+            </p>
+            <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100">
+              <div className="h-full rounded-full bg-brand-600" style={{ width: `${collectionRate}%` }} />
+            </div>
+          </div>
+          <div className="grid gap-2">
+            <ReportFollowUpLine icon={CheckCircle2} label="Lunas" tone="brand" value={invoices.length - unpaidInvoices.length} />
+            <ReportFollowUpLine icon={CalendarClock} label="Belum bayar" tone="amber" value={unpaidInvoices.length} />
+            <ReportFollowUpLine icon={Bell} label="Jatuh tempo" tone="red" value={overdueInvoices.length} />
+          </div>
+        </div>
+      </section>
+
       <section className="panel p-5">
         <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -2049,10 +2829,6 @@ function ReportsScreen({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="btn btn-secondary" onClick={() => void exportReportCsv()}>
-              <Download className="h-4 w-4" aria-hidden="true" />
-              CSV Laporan
-            </button>
             <span className="rounded-full bg-amber-50 px-3 py-1 text-sm font-bold text-amber-700">
               {formatPlainNumber(reminderInvoices.length)} perlu ditindaklanjuti
             </span>
@@ -2257,16 +3033,6 @@ function ReportsScreen({
         )}
       </section>
 
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {metrics.map((metric) => (
-          <div key={metric.label} className="panel p-4">
-            <p className="text-sm font-semibold text-slate-500">{metric.label}</p>
-            <p className="mt-2 text-3xl font-bold tracking-normal">{metric.value}</p>
-            <p className="mt-1 text-sm font-semibold text-brand-700">{formatRupiah(metric.amount)}</p>
-          </div>
-        ))}
-      </section>
-
       <section className="grid gap-5 lg:grid-cols-2">
         <div className="panel p-5">
           <h2 className="mb-4 flex items-center gap-2 text-lg font-bold tracking-normal">
@@ -2300,9 +3066,9 @@ function ReportsScreen({
             <Wallet className="h-5 w-5 text-brand-700" aria-hidden="true" />
             Riwayat pembayaran
           </h2>
-          {payments.length ? (
+          {recentPayments.length ? (
             <div className="space-y-3">
-              {payments.slice(0, 8).map((payment) => {
+              {recentPayments.slice(0, 8).map((payment) => {
                 const invoice = documents.find((document) => document.id === payment.documentId)
                 return (
                   <div key={payment.id} className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-4">
@@ -2385,6 +3151,7 @@ function SettingsScreen({
     bankAccountsText: businessProfile.bankAccounts.join('\n'),
   })
   const [logoError, setLogoError] = useState('')
+  const [settingsSection, setSettingsSection] = useState<'profile' | 'documents' | 'backup' | 'app'>('profile')
 
   const handleLogoUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
@@ -2437,227 +3204,542 @@ function SettingsScreen({
     lastBackupAt,
   })
   const launchReadinessScore = getLaunchReadinessScore(launchReadinessItems)
+  const profileReady = Boolean(form.name.trim() && form.phone.trim())
+  const settingsYear = todayISO().slice(0, 4)
+  const cloudStatusLabel = cloudUser ? 'Cloud terhubung' : cloudAuthReady ? 'Belum login cloud' : 'Memeriksa cloud'
 
   return (
-    <div className="grid gap-5 lg:grid-cols-[1fr_360px]">
-      <form className="panel space-y-4 p-5" onSubmit={(event) => void submit(event)}>
-        <h2 className="text-lg font-bold tracking-normal">Profil Usaha</h2>
-        <section className="rounded-lg border border-slate-200 p-4">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-            <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50 text-slate-400">
+    <div className="space-y-5">
+      <section className="space-y-4">
+        <SettingsSectionCard
+          actionLabel="Edit Profil"
+          active={settingsSection === 'profile'}
+          icon={Building2}
+          number="1"
+          subtitle={profileReady ? 'Identitas usaha siap dipakai di dokumen.' : 'Lengkapi nama usaha dan WhatsApp.'}
+          title="Profil Usaha"
+          tone={profileReady ? 'bg-brand-50 text-brand-700' : 'bg-amber-50 text-amber-700'}
+          onAction={() => setSettingsSection('profile')}
+        >
+          <div className="grid grid-cols-[80px_minmax(0,1fr)] gap-4 md:grid-cols-[auto_minmax(0,1fr)]">
+            <div className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50 text-slate-400 md:h-24 md:w-24">
               {form.logoUrl ? (
-                <img src={form.logoUrl} alt="" className="h-full w-full object-contain p-1" />
+                <img src={form.logoUrl} alt="" className="h-full w-full object-contain p-2" />
               ) : (
-                <ImageIcon className="h-8 w-8" aria-hidden="true" />
+                <ImageIcon className="h-9 w-9" aria-hidden="true" />
               )}
             </div>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-bold text-slate-900">Logo usaha</p>
-              <p className="mt-1 text-sm text-slate-500">
-                Logo muncul di preview, export JPG, dan ikut tersimpan di backup JSON.
-              </p>
-              {logoError ? <p className="mt-2 text-sm font-semibold text-red-700">{logoError}</p> : null}
-              <div className="mt-3 flex flex-wrap gap-2">
-                <label className="btn btn-secondary">
-                  <Upload className="h-4 w-4" aria-hidden="true" />
-                  Upload Logo
-                  <input className="sr-only" type="file" accept="image/*" onChange={handleLogoUpload} />
-                </label>
-                {form.logoUrl ? (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => setForm({ ...form, logoUrl: '' })}
-                  >
-                    Hapus Logo
-                  </button>
-                ) : null}
-              </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <SettingsPreviewItem icon={Building2} label="Nama Usaha" value={form.name || 'Belum diisi'} />
+              <SettingsPreviewItem icon={MessageCircle} label="WhatsApp" value={form.phone || 'Belum diisi'} />
+              <SettingsPreviewItem icon={Users} label="Nama Pemilik" value={form.ownerName || 'Belum diisi'} />
+              <SettingsPreviewItem icon={FileText} label="Email" value={form.email || 'Belum diisi'} />
             </div>
           </div>
-        </section>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <TextField label="Nama usaha" value={form.name} onChange={(value) => setForm({ ...form, name: value })} />
-          <TextField label="Nama pemilik" value={form.ownerName} onChange={(value) => setForm({ ...form, ownerName: value })} />
-          <TextField label="Nomor WhatsApp" value={form.phone} onChange={(value) => setForm({ ...form, phone: value })} />
-          <TextField label="Email" type="email" value={form.email} onChange={(value) => setForm({ ...form, email: value })} />
-          <label className="sm:col-span-2">
-            <span className="label">Alamat</span>
-            <textarea className="field min-h-24" value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} />
-          </label>
-          <label className="sm:col-span-2">
-            <span className="label">Nomor rekening</span>
-            <textarea
-              className="field min-h-24"
-              placeholder="BCA 123456789 a.n. Nama Usaha"
-              value={form.bankAccountsText}
-              onChange={(event) => setForm({ ...form, bankAccountsText: event.target.value })}
-            />
-          </label>
-          <label className="sm:col-span-2">
-            <span className="label">Catatan pembayaran</span>
-            <textarea className="field min-h-24" value={form.paymentNotes} onChange={(event) => setForm({ ...form, paymentNotes: event.target.value })} />
-          </label>
-        </div>
-        <section className="rounded-lg border border-slate-200 p-4">
-          <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <Palette className="h-4 w-4 text-brand-700" aria-hidden="true" />
-            Template Dokumen
-          </h3>
-          <div className="mt-3 grid gap-3 md:grid-cols-3">
-            {(Object.entries(DOCUMENT_TEMPLATE_LABEL) as Array<[DocumentTemplate, string]>).map(
-              ([templateId, label]) => (
-                <label
-                  key={templateId}
-                  className={`rounded-lg border p-3 text-sm transition ${
-                    form.documentTemplate === templateId
-                      ? 'border-brand-600 bg-brand-50 text-brand-700'
-                      : 'border-slate-200 text-slate-600'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    className="sr-only"
-                    name="documentTemplate"
-                    value={templateId}
-                    checked={form.documentTemplate === templateId}
-                    onChange={() => setForm({ ...form, documentTemplate: templateId })}
-                  />
-                  <span className="font-bold">{label}</span>
-                  <span className="mt-1 block text-xs">
-                    {templateId === 'simple-green'
-                      ? 'Hijau AMAN, ringan untuk UMKM.'
-                      : templateId === 'professional-white'
-                        ? 'Putih bersih untuk dokumen formal.'
-                        : 'Header gelap untuk kesan modern.'}
-                  </span>
-                </label>
-              ),
-            )}
-          </div>
-        </section>
-        <section className="rounded-lg border border-slate-200 p-4">
-          <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <CalendarClock className="h-4 w-4 text-brand-700" aria-hidden="true" />
-            Reminder
-          </h3>
-          <div className="mt-3 grid gap-3 sm:grid-cols-[180px_1fr]">
-            <NumberField
-              label="Hari sebelum tempo"
-              min={1}
-              value={form.reminderLeadDays}
-              onChange={(value) => setForm({ ...form, reminderLeadDays: Math.min(30, Math.max(1, value)) })}
-            />
-            <label>
-              <span className="label">Template pesan</span>
-              <textarea
-                className="field min-h-24"
-                value={form.reminderMessageTemplate}
-                onChange={(event) => setForm({ ...form, reminderMessageTemplate: event.target.value })}
-              />
-            </label>
-          </div>
-        </section>
-        <section className="rounded-lg border border-slate-200 p-4">
-          <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <Cloud className="h-4 w-4 text-brand-700" aria-hidden="true" />
-            Cloud Target
-          </h3>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <TextField
-              label="Provider"
-              value={form.cloudProviderName}
-              onChange={(value) => setForm({ ...form, cloudProviderName: value })}
-            />
-            <TextField
-              label="Folder backup"
-              value={form.cloudBackupFolder}
-              onChange={(value) => setForm({ ...form, cloudBackupFolder: value })}
-            />
-            <label className="flex items-center gap-2 text-sm font-semibold text-slate-600 sm:col-span-2">
-              <input
-                type="checkbox"
-                className="h-4 w-4 rounded border-slate-300 text-brand-600"
-                checked={form.cloudSyncEnabled}
-                onChange={(event) => setForm({ ...form, cloudSyncEnabled: event.target.checked })}
-              />
-              Siapkan metadata cloud untuk paket Pro
-            </label>
-          </div>
-        </section>
-        <button type="submit" className="btn btn-primary">
-          <Save className="h-4 w-4" aria-hidden="true" />
-          Simpan Profil
-        </button>
-      </form>
+        </SettingsSectionCard>
 
-      <aside className="space-y-5">
-        <section className="panel p-5">
-          <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
-            <DatabaseBackup className="h-5 w-5 text-brand-700" aria-hidden="true" />
-            Backup & Restore
-          </h2>
-          <p className="mt-2 text-sm text-slate-500">
-            Data tersimpan lokal di perangkat. Restore akan membuat snapshot data lama sebelum menimpa data.
-          </p>
-          <div className="mt-4 space-y-3">
+        <SettingsSectionCard
+          actionLabel="Atur Format"
+          active={settingsSection === 'documents'}
+          icon={FileText}
+          number="2"
+          subtitle="Nomor dokumen otomatis"
+          title="Dokumen & Penomoran"
+          tone="bg-blue-50 text-blue-700"
+          onAction={() => setSettingsSection('documents')}
+        >
+          <div className="grid gap-3 sm:grid-cols-3">
+            <SettingsCodePreview label="Invoice" value={`INV-${settingsYear}-0001`} />
+            <SettingsCodePreview label="Quote / Penawaran" value={`QUO-${settingsYear}-0001`} />
+            <SettingsCodePreview label="Kwitansi" value={`RCP-${settingsYear}-0001`} />
+          </div>
+        </SettingsSectionCard>
+
+        <SettingsSectionCard
+          actionLabel="Buka Backup"
+          active={settingsSection === 'backup'}
+          icon={ShieldCheck}
+          number="3"
+          subtitle="Backup lokal dan cloud manual"
+          title="Backup & Keamanan Data"
+          tone={dataSafetyReport.hasBlockingIssues ? 'bg-red-50 text-red-700' : 'bg-brand-50 text-brand-700'}
+          onAction={() => setSettingsSection('backup')}
+        >
+          <div className="grid gap-3 lg:grid-cols-3">
+            <SettingsInfoPill icon={CheckCircle2} label={dataSafetyReport.summary} value="Audit data lokal" />
+            <SettingsInfoPill icon={Cloud} label={cloudStatusLabel} value={cloudUser?.email || 'Backup cloud manual'} />
+            <SettingsInfoPill
+              icon={CalendarClock}
+              label={lastBackupAt ? formatDate(lastBackupAt.slice(0, 10)) : 'Belum ada backup'}
+              value="Backup lokal terakhir"
+            />
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
             <button type="button" className="btn btn-primary w-full" onClick={() => void onBackup()}>
-              <Download className="h-4 w-4" aria-hidden="true" />
-              Backup JSON
+              <Upload className="h-4 w-4" aria-hidden="true" />
+              Backup Sekarang
             </button>
             <label className="btn btn-secondary w-full">
-              <Upload className="h-4 w-4" aria-hidden="true" />
-              Restore JSON
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              Restore Data
               <input className="sr-only" type="file" accept="application/json" onChange={onRestore} />
             </label>
           </div>
-          <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
-            Backup terakhir: {lastBackupAt ? formatDate(lastBackupAt.slice(0, 10)) : 'Belum ada'}
-          </p>
-        </section>
+        </SettingsSectionCard>
 
-        <DataSafetyPanel
-          lastBackupAt={lastBackupAt}
-          lastRestoreAt={lastRestoreAt}
-          report={dataSafetyReport}
-          onExportReport={onExportSafetyReport}
-        />
+        <SettingsSectionCard
+          actionLabel="Atur Reminder"
+          active={settingsSection === 'documents'}
+          icon={Bell}
+          number="4"
+          subtitle="Pengingat untuk tagihan dan quote"
+          title="Reminder & Notifikasi"
+          tone="bg-brand-50 text-brand-700"
+          onAction={() => setSettingsSection('documents')}
+        >
+          <div className="divide-y divide-slate-100">
+            <SettingsTogglePreview
+              icon={CalendarClock}
+              label="Reminder invoice jatuh tempo"
+              value={`Pengingat ${form.reminderLeadDays || 7} hari sebelum jatuh tempo`}
+            />
+            <SettingsTogglePreview
+              icon={FileText}
+              label="Follow-up quote"
+              value="Ditampilkan di laporan outstanding quote"
+            />
+            <SettingsTogglePreview
+              icon={Wallet}
+              label="Status pembayaran"
+              value="Dihitung otomatis dari pembayaran invoice"
+            />
+          </div>
+        </SettingsSectionCard>
 
-        <CloudBackupPanel
-          authReady={cloudAuthReady}
-          busy={cloudBusy}
-          cloudBackupHistory={cloudBackupHistory}
-          cloudBackupSummary={cloudBackupSummary}
-          cloudHistoryLoaded={cloudHistoryLoaded}
-          lastCloudBackupAt={lastCloudBackupAt}
-          lastCloudRestoreAt={lastCloudRestoreAt}
-          localCloudSummary={localCloudSummary}
-          user={cloudUser}
-          onBackup={onCloudBackup}
-          onHistoryRestore={onCloudHistoryRestore}
-          onLogin={onCloudLogin}
-          onLogout={onCloudLogout}
-          onRestore={onCloudRestore}
-        />
+        <SettingsSectionCard
+          actionLabel="Atur Tampilan"
+          active={settingsSection === 'documents'}
+          icon={Palette}
+          number="5"
+          subtitle="Logo, template, dan warna dokumen"
+          title="Tampilan Dokumen"
+          tone="bg-emerald-50 text-emerald-700"
+          onAction={() => setSettingsSection('documents')}
+        >
+          <div className="grid gap-3 md:grid-cols-3">
+            <SettingsPreviewItem icon={ImageIcon} label="Logo usaha" value={form.logoUrl ? 'Sudah ada' : 'Belum diisi'} />
+            <SettingsPreviewItem
+              icon={FileText}
+              label="Template dokumen"
+              value={DOCUMENT_TEMPLATE_LABEL[form.documentTemplate as DocumentTemplate]}
+            />
+            <SettingsPreviewItem icon={Palette} label="Warna dokumen" value="Hijau AMAN" />
+          </div>
+        </SettingsSectionCard>
 
-        <LaunchReadinessPanel items={launchReadinessItems} score={launchReadinessScore} />
+        <SettingsSectionCard
+          actionLabel="Buka Bantuan"
+          active={settingsSection === 'app'}
+          icon={MessageCircle}
+          number="6"
+          subtitle="Feedback, bantuan, dan info aplikasi"
+          title="Bantuan"
+          tone="bg-blue-50 text-blue-700"
+          onAction={() => setSettingsSection('app')}
+        >
+          <div className="divide-y divide-slate-100">
+            <SettingsLinkPreview
+              label="Panduan penggunaan"
+              value="Pelajari cara memakai AMAN Invoice"
+              onClick={() => setSettingsSection('app')}
+            />
+            <SettingsLinkPreview
+              label="Hubungi bantuan"
+              value="Tim AMAN Digital siap membantu"
+              onClick={() => setSettingsSection('app')}
+            />
+            <SettingsLinkPreview
+              label="Tentang aplikasi"
+              value="Versi, status beta, dan catatan data lokal"
+              onClick={() => setSettingsSection('app')}
+            />
+          </div>
+        </SettingsSectionCard>
+      </section>
 
-        <ProCloudPanel
-          businessProfile={businessProfile}
-          lastBackupAt={lastBackupAt}
-          onCloudPackage={onCloudPackage}
-        />
+      {settingsSection === 'profile' ? (
+        <form className="panel space-y-4 p-5" onSubmit={(event) => void submit(event)}>
+          <h2 className="text-lg font-bold tracking-normal">Profil Usaha</h2>
+          <section className="rounded-lg border border-slate-200 p-4">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+              <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50 text-slate-400">
+                {form.logoUrl ? (
+                  <img src={form.logoUrl} alt="" className="h-full w-full object-contain p-1" />
+                ) : (
+                  <ImageIcon className="h-8 w-8" aria-hidden="true" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold text-slate-900">Logo usaha</p>
+                {logoError ? <p className="mt-2 text-sm font-semibold text-red-700">{logoError}</p> : null}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <label className="btn btn-secondary">
+                    <Upload className="h-4 w-4" aria-hidden="true" />
+                    Upload Logo
+                    <input className="sr-only" type="file" accept="image/*" onChange={handleLogoUpload} />
+                  </label>
+                  {form.logoUrl ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setForm({ ...form, logoUrl: '' })}
+                    >
+                      Hapus Logo
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          </section>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <TextField label="Nama usaha" value={form.name} onChange={(value) => setForm({ ...form, name: value })} />
+            <TextField label="Nama pemilik" value={form.ownerName} onChange={(value) => setForm({ ...form, ownerName: value })} />
+            <TextField label="Nomor WhatsApp" value={form.phone} onChange={(value) => setForm({ ...form, phone: value })} />
+            <TextField label="Email" type="email" value={form.email} onChange={(value) => setForm({ ...form, email: value })} />
+            <label className="sm:col-span-2">
+              <span className="label">Alamat</span>
+              <textarea className="field min-h-24" value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} />
+            </label>
+            <label className="sm:col-span-2">
+              <span className="label">Nomor rekening</span>
+              <textarea
+                className="field min-h-24"
+                placeholder="BCA 123456789 a.n. Nama Usaha"
+                value={form.bankAccountsText}
+                onChange={(event) => setForm({ ...form, bankAccountsText: event.target.value })}
+              />
+            </label>
+            <label className="sm:col-span-2">
+              <span className="label">Catatan pembayaran</span>
+              <textarea className="field min-h-24" value={form.paymentNotes} onChange={(event) => setForm({ ...form, paymentNotes: event.target.value })} />
+            </label>
+          </div>
+          <button type="submit" className="btn btn-primary w-full sm:w-auto">
+            <Save className="h-4 w-4" aria-hidden="true" />
+            Simpan Profil
+          </button>
+        </form>
+      ) : null}
 
-        <AppInfoPanel />
+      {settingsSection === 'documents' ? (
+        <form className="panel space-y-4 p-5" onSubmit={(event) => void submit(event)}>
+          <h2 className="text-lg font-bold tracking-normal">Dokumen & Reminder</h2>
+          <section className="rounded-lg border border-slate-200 p-4">
+            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <Palette className="h-4 w-4 text-brand-700" aria-hidden="true" />
+              Template Dokumen
+            </h3>
+            <div className="mt-3 grid gap-3 md:grid-cols-3">
+              {(Object.entries(DOCUMENT_TEMPLATE_LABEL) as Array<[DocumentTemplate, string]>).map(
+                ([templateId, label]) => (
+                  <label
+                    key={templateId}
+                    className={`rounded-lg border p-3 text-sm transition ${
+                      form.documentTemplate === templateId
+                        ? 'border-brand-600 bg-brand-50 text-brand-700'
+                        : 'border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      className="sr-only"
+                      name="documentTemplate"
+                      value={templateId}
+                      checked={form.documentTemplate === templateId}
+                      onChange={() => setForm({ ...form, documentTemplate: templateId })}
+                    />
+                    <span className="font-bold">{label}</span>
+                  </label>
+                ),
+              )}
+            </div>
+          </section>
+          <section className="rounded-lg border border-slate-200 p-4">
+            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <CalendarClock className="h-4 w-4 text-brand-700" aria-hidden="true" />
+              Reminder
+            </h3>
+            <div className="mt-3 grid gap-3 sm:grid-cols-[180px_1fr]">
+              <NumberField
+                label="Hari sebelum tempo"
+                min={1}
+                value={form.reminderLeadDays}
+                onChange={(value) => setForm({ ...form, reminderLeadDays: Math.min(30, Math.max(1, value)) })}
+              />
+              <label>
+                <span className="label">Template pesan</span>
+                <textarea
+                  className="field min-h-24"
+                  value={form.reminderMessageTemplate}
+                  onChange={(event) => setForm({ ...form, reminderMessageTemplate: event.target.value })}
+                />
+              </label>
+            </div>
+          </section>
+          <button type="submit" className="btn btn-primary w-full sm:w-auto">
+            <Save className="h-4 w-4" aria-hidden="true" />
+            Simpan Dokumen
+          </button>
+        </form>
+      ) : null}
 
-        <section className="panel p-5">
-          <h2 className="text-lg font-bold tracking-normal">PWA + Android</h2>
-          <p className="mt-2 text-sm text-slate-500">
-            Aplikasi sudah disiapkan sebagai PWA dan bisa disinkronkan ke Capacitor untuk build APK debug.
-          </p>
-        </section>
-      </aside>
+      {settingsSection === 'backup' ? (
+        <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
+          <div className="space-y-5">
+            <CloudBackupPanel
+              authReady={cloudAuthReady}
+              busy={cloudBusy}
+              cloudBackupHistory={cloudBackupHistory}
+              cloudBackupSummary={cloudBackupSummary}
+              cloudHistoryLoaded={cloudHistoryLoaded}
+              lastCloudBackupAt={lastCloudBackupAt}
+              lastCloudRestoreAt={lastCloudRestoreAt}
+              localCloudSummary={localCloudSummary}
+              user={cloudUser}
+              onBackup={onCloudBackup}
+              onHistoryRestore={onCloudHistoryRestore}
+              onLogin={onCloudLogin}
+              onLogout={onCloudLogout}
+              onRestore={onCloudRestore}
+            />
+
+            <section className="panel p-5">
+              <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
+                <DatabaseBackup className="h-5 w-5 text-brand-700" aria-hidden="true" />
+                Backup JSON
+              </h2>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <button type="button" className="btn btn-primary w-full" onClick={() => void onBackup()}>
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                  Backup JSON
+                </button>
+                <label className="btn btn-secondary w-full">
+                  <Upload className="h-4 w-4" aria-hidden="true" />
+                  Restore JSON
+                  <input className="sr-only" type="file" accept="application/json" onChange={onRestore} />
+                </label>
+              </div>
+              <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
+                Backup terakhir: {lastBackupAt ? formatDate(lastBackupAt.slice(0, 10)) : 'Belum ada'}
+              </p>
+            </section>
+          </div>
+
+          <aside className="space-y-5">
+            <DataSafetyPanel
+              lastBackupAt={lastBackupAt}
+              lastRestoreAt={lastRestoreAt}
+              report={dataSafetyReport}
+              onExportReport={onExportSafetyReport}
+            />
+
+            <details className="panel p-5">
+              <summary className="cursor-pointer text-lg font-bold tracking-normal text-slate-900">
+                Cloud Target
+              </summary>
+              <form className="mt-4 space-y-3" onSubmit={(event) => void submit(event)}>
+                <TextField
+                  label="Provider"
+                  value={form.cloudProviderName}
+                  onChange={(value) => setForm({ ...form, cloudProviderName: value })}
+                />
+                <TextField
+                  label="Folder backup"
+                  value={form.cloudBackupFolder}
+                  onChange={(value) => setForm({ ...form, cloudBackupFolder: value })}
+                />
+                <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-slate-300 text-brand-600"
+                    checked={form.cloudSyncEnabled}
+                    onChange={(event) => setForm({ ...form, cloudSyncEnabled: event.target.checked })}
+                  />
+                  Metadata cloud
+                </label>
+                <button type="submit" className="btn btn-secondary w-full">
+                  <Save className="h-4 w-4" aria-hidden="true" />
+                  Simpan Target
+                </button>
+              </form>
+            </details>
+          </aside>
+        </div>
+      ) : null}
+
+      {settingsSection === 'app' ? (
+        <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
+          <AppInfoPanel />
+          <aside className="space-y-5">
+            <LaunchReadinessPanel items={launchReadinessItems} score={launchReadinessScore} />
+            <ProCloudPanel
+              businessProfile={businessProfile}
+              lastBackupAt={lastBackupAt}
+              onCloudPackage={onCloudPackage}
+            />
+            <section className="panel p-5">
+              <h2 className="text-lg font-bold tracking-normal">PWA + Android</h2>
+              <p className="mt-2 text-sm text-slate-500">
+                Aplikasi sudah disiapkan sebagai PWA dan bisa disinkronkan ke Capacitor untuk build APK debug.
+              </p>
+            </section>
+          </aside>
+        </div>
+      ) : null}
     </div>
+  )
+}
+
+function SettingsSectionCard({
+  actionLabel,
+  active,
+  children,
+  icon: Icon,
+  number,
+  onAction,
+  subtitle,
+  title,
+  tone,
+}: {
+  actionLabel: string
+  active: boolean
+  children: React.ReactNode
+  icon: typeof FileText
+  number: string
+  onAction: () => void
+  subtitle: string
+  title: string
+  tone: string
+}) {
+  return (
+    <section className={`panel p-5 ${active ? 'border-brand-200 ring-1 ring-brand-100' : ''}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-4">
+          <span className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-lg ${tone}`}>
+            <Icon className="h-7 w-7" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold tracking-normal text-slate-950 sm:text-xl">
+              {number}. {title}
+            </h2>
+            <p className="mt-1 text-sm text-slate-500">{subtitle}</p>
+          </div>
+        </div>
+        <button type="button" className="btn btn-secondary min-h-10 shrink-0 px-3 py-2" onClick={onAction}>
+          <Edit3 className="h-4 w-4" aria-hidden="true" />
+          <span>{actionLabel}</span>
+        </button>
+      </div>
+      <div className="mt-5">{children}</div>
+    </section>
+  )
+}
+
+function SettingsPreviewItem({
+  icon: Icon,
+  label,
+  value,
+}: {
+  icon: typeof FileText
+  label: string
+  value: string
+}) {
+  return (
+    <div className="flex items-start gap-3">
+      <Icon className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" aria-hidden="true" />
+      <div className="min-w-0">
+        <p className="truncate font-bold text-slate-900">{value}</p>
+        <p className="text-xs font-semibold text-slate-500">{label}</p>
+      </div>
+    </div>
+  )
+}
+
+function SettingsCodePreview({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg bg-slate-50 p-3">
+      <p className="font-bold text-slate-900">{value}</p>
+      <p className="mt-1 text-sm text-slate-500">{label}</p>
+    </div>
+  )
+}
+
+function SettingsInfoPill({
+  icon: Icon,
+  label,
+  value,
+}: {
+  icon: typeof FileText
+  label: string
+  value: string
+}) {
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-3">
+      <div className="flex items-center gap-3">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700">
+          <Icon className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <span className="min-w-0">
+          <span className="block truncate font-bold text-slate-900">{label}</span>
+          <span className="block truncate text-sm text-slate-500">{value}</span>
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function SettingsTogglePreview({
+  icon: Icon,
+  label,
+  value,
+}: {
+  icon: typeof FileText
+  label: string
+  value: string
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-3">
+      <div className="flex min-w-0 items-start gap-3">
+        <Icon className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" aria-hidden="true" />
+        <div className="min-w-0">
+          <p className="font-bold text-slate-900">{label}</p>
+          <p className="text-sm text-slate-500">{value}</p>
+        </div>
+      </div>
+      <span className="h-7 w-12 shrink-0 rounded-full bg-brand-600 p-1">
+        <span className="block h-5 w-5 translate-x-5 rounded-full bg-white shadow-sm" />
+      </span>
+    </div>
+  )
+}
+
+function SettingsLinkPreview({
+  label,
+  onClick,
+  value,
+}: {
+  label: string
+  onClick: () => void
+  value: string
+}) {
+  return (
+    <button type="button" className="flex w-full items-center justify-between gap-3 py-3 text-left" onClick={onClick}>
+      <span>
+        <span className="block font-bold text-slate-900">{label}</span>
+        <span className="block text-sm text-slate-500">{value}</span>
+      </span>
+      <span className="text-2xl text-slate-400">&gt;</span>
+    </button>
   )
 }
 
@@ -3392,42 +4474,55 @@ function DocumentDetailScreen({
       </section>
 
       <aside className="space-y-5">
-        <section className="panel space-y-3 p-5">
-          <h2 className="text-lg font-bold tracking-normal">Aksi Dokumen</h2>
-          <div className="grid grid-cols-2 gap-2">
-            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void sharePdf()}>
-              <Send className="h-4 w-4" aria-hidden="true" />
-              Share PDF
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={openWhatsApp}>
-              <MessageCircle className="h-4 w-4" aria-hidden="true" />
-              WhatsApp
-            </button>
-            <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void exportPdf()}>
-              <Download className="h-4 w-4" aria-hidden="true" />
-              PDF
-            </button>
-            <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void exportImage()}>
-              <ImageDown className="h-4 w-4" aria-hidden="true" />
-              JPG
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => void exportJson()}>
-              <FileJson className="h-4 w-4" aria-hidden="true" />
-              JSON
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => void copyMessage()}>
-              <Clipboard className="h-4 w-4" aria-hidden="true" />
-              Salin
-            </button>
-            <button type="button" className="btn btn-secondary" disabled={Boolean(document.archivedAt)} onClick={onEdit}>
-              <Edit3 className="h-4 w-4" aria-hidden="true" />
-              Edit
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={onDuplicate}>
-              <Copy className="h-4 w-4" aria-hidden="true" />
-              Duplikat
-            </button>
+        <section className="panel space-y-4 p-5">
+          <div>
+            <h2 className="text-lg font-bold tracking-normal">Aksi Dokumen</h2>
+            <p className="text-sm text-slate-500">Kirim, simpan, atau proses dokumen ini.</p>
           </div>
+          <div className="space-y-2">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Kirim & export</p>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void sharePdf()}>
+                <Send className="h-4 w-4" aria-hidden="true" />
+                Kirim PDF
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={openWhatsApp}>
+                <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                Buka WA
+              </button>
+              <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void exportPdf()}>
+                <Download className="h-4 w-4" aria-hidden="true" />
+                Simpan PDF
+              </button>
+              <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void exportImage()}>
+                <ImageDown className="h-4 w-4" aria-hidden="true" />
+                Simpan JPG
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-200 pt-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Kelola dokumen</p>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" className="btn btn-secondary" disabled={Boolean(document.archivedAt)} onClick={onEdit}>
+                <Edit3 className="h-4 w-4" aria-hidden="true" />
+                Edit
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={onDuplicate}>
+                <Copy className="h-4 w-4" aria-hidden="true" />
+                Duplikat
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => void copyMessage()}>
+                <Clipboard className="h-4 w-4" aria-hidden="true" />
+                Salin Pesan
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => void exportJson()}>
+                <FileJson className="h-4 w-4" aria-hidden="true" />
+                JSON
+              </button>
+            </div>
+          </div>
+
           {document.type === 'quote' && document.status !== 'converted' && !document.archivedAt ? (
             <button type="button" className="btn btn-primary w-full" onClick={onConvert}>
               <CreditCard className="h-4 w-4" aria-hidden="true" />
@@ -3443,40 +4538,46 @@ function DocumentDetailScreen({
               Catat Pembayaran
             </button>
           ) : null}
-          {document.archivedAt ? (
-            <button type="button" className="btn btn-secondary w-full" onClick={() => void onRestore()}>
-              <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              Kembalikan dari Arsip
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-secondary w-full"
-              onClick={() => {
-                if (window.confirm('Arsipkan dokumen ini? Dokumen tidak akan muncul di ringkasan aktif.')) {
-                  void onArchive()
-                }
-              }}
-            >
-              <Archive className="h-4 w-4" aria-hidden="true" />
-              Arsipkan
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-danger w-full"
-            onClick={() => {
-              const confirmed = window.confirm(
-                document.type === 'invoice'
-                  ? 'Hapus permanen invoice ini? Pembayaran dan kwitansi terkait juga akan dihapus.'
-                  : 'Hapus permanen dokumen ini? Aksi ini tidak bisa dibatalkan.',
-              )
-              if (confirmed) void onDelete()
-            }}
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-            Hapus Permanen
-          </button>
+
+          <details className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <summary className="cursor-pointer text-sm font-bold text-slate-700">Arsip & hapus</summary>
+            <div className="mt-3 space-y-2">
+              {document.archivedAt ? (
+                <button type="button" className="btn btn-secondary w-full" onClick={() => void onRestore()}>
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                  Kembalikan dari Arsip
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-secondary w-full"
+                  onClick={() => {
+                    if (window.confirm('Arsipkan dokumen ini? Dokumen tidak akan muncul di ringkasan aktif.')) {
+                      void onArchive()
+                    }
+                  }}
+                >
+                  <Archive className="h-4 w-4" aria-hidden="true" />
+                  Arsipkan
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-danger w-full"
+                onClick={() => {
+                  const confirmed = window.confirm(
+                    document.type === 'invoice'
+                      ? 'Hapus permanen invoice ini? Pembayaran dan kwitansi terkait juga akan dihapus.'
+                      : 'Hapus permanen dokumen ini? Aksi ini tidak bisa dibatalkan.',
+                  )
+                  if (confirmed) void onDelete()
+                }}
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                Hapus Permanen
+              </button>
+            </div>
+          </details>
         </section>
 
         <section className="panel space-y-3 p-5">
@@ -3663,6 +4764,25 @@ function DocumentFormScreen({
   const [quoteFollowUpDueDate, setQuoteFollowUpDueDate] = useState(initialQuoteFollowUp.dueDate)
   const [quoteFollowUpLastContactAt, setQuoteFollowUpLastContactAt] = useState(initialQuoteFollowUp.lastContactAt)
   const [quoteFollowUpNote, setQuoteFollowUpNote] = useState(initialQuoteFollowUp.note)
+  const [quoteApprovalOpen, setQuoteApprovalOpen] = useState(
+    Boolean(
+      initialQuoteApproval.status !== 'pending' ||
+        initialQuoteApproval.approverName ||
+        initialQuoteApproval.approverRole ||
+        initialQuoteApproval.approvedAt ||
+        initialQuoteApproval.note,
+    ),
+  )
+  const [quoteFollowUpOpen, setQuoteFollowUpOpen] = useState(
+    Boolean(
+      initialQuoteFollowUp.status !== 'open' ||
+        initialQuoteFollowUp.ownerName ||
+        initialQuoteFollowUp.nextAction ||
+        initialQuoteFollowUp.dueDate ||
+        initialQuoteFollowUp.lastContactAt ||
+        initialQuoteFollowUp.note,
+    ),
+  )
   const [saveNewItems, setSaveNewItems] = useState(true)
   const [error, setError] = useState('')
 
@@ -4012,89 +5132,106 @@ function DocumentFormScreen({
           ) : null}
 
           {type === 'quote' ? (
-            <>
-              <section className="panel space-y-3 p-5">
-                <h2 className="text-lg font-bold tracking-normal">Jenis Pengadaan</h2>
-                <label>
-                  <span className="label">Kategori quote</span>
-                  <select
-                    className="field"
-                    value={quoteProcurementType}
-                    onChange={(event) => setQuoteProcurementType(event.target.value as QuoteProcurementType)}
-                  >
-                    {QUOTE_PROCUREMENT_TYPES.map((option) => (
-                      <option key={option} value={option}>
-                        {QUOTE_PROCUREMENT_LABEL[option]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </section>
+            <section className="panel space-y-4 p-5">
+              <div>
+                <h2 className="text-lg font-bold tracking-normal">Quote</h2>
+                <p className="text-sm text-slate-500">Isi kategori dulu. TTD dan follow-up bisa dilengkapi saat perlu.</p>
+              </div>
+              <label>
+                <span className="label">Jenis pengadaan</span>
+                <select
+                  className="field"
+                  value={quoteProcurementType}
+                  onChange={(event) => setQuoteProcurementType(event.target.value as QuoteProcurementType)}
+                >
+                  {QUOTE_PROCUREMENT_TYPES.map((option) => (
+                    <option key={option} value={option}>
+                      {QUOTE_PROCUREMENT_LABEL[option]}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-              <section className="panel space-y-3 p-5">
-                <h2 className="text-lg font-bold tracking-normal">TTD Pelanggan</h2>
-                <label>
-                  <span className="label">Status TTD</span>
-                  <select
-                    className="field"
-                    value={quoteApprovalStatus}
-                    onChange={(event) => setQuoteApprovalStatus(event.target.value as QuoteApprovalStatus)}
-                  >
-                    {QUOTE_APPROVAL_STATUSES.map((option) => (
-                      <option key={option} value={option}>
-                        {QUOTE_APPROVAL_STATUS_LABEL[option]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <TextField label="Nama penandatangan" value={quoteApproverName} onChange={setQuoteApproverName} />
-                <TextField label="Jabatan/peran" value={quoteApproverRole} onChange={setQuoteApproverRole} />
-                <TextField label="Tanggal TTD" type="date" value={quoteApprovedAt} onChange={setQuoteApprovedAt} />
-                <label>
-                  <span className="label">Catatan internal</span>
-                  <textarea
-                    className="field min-h-24"
-                    value={quoteApprovalNote}
-                    onChange={(event) => setQuoteApprovalNote(event.target.value)}
-                  />
-                </label>
-              </section>
+              <details
+                className="rounded-lg border border-slate-200 bg-slate-50 p-3"
+                open={quoteApprovalOpen}
+                onToggle={(event) => setQuoteApprovalOpen(event.currentTarget.open)}
+              >
+                <summary className="cursor-pointer text-sm font-bold text-slate-700">
+                  TTD Pelanggan - {QUOTE_APPROVAL_STATUS_LABEL[quoteApprovalStatus]}
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <label>
+                    <span className="label">Status TTD</span>
+                    <select
+                      className="field"
+                      value={quoteApprovalStatus}
+                      onChange={(event) => setQuoteApprovalStatus(event.target.value as QuoteApprovalStatus)}
+                    >
+                      {QUOTE_APPROVAL_STATUSES.map((option) => (
+                        <option key={option} value={option}>
+                          {QUOTE_APPROVAL_STATUS_LABEL[option]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <TextField label="Nama penandatangan" value={quoteApproverName} onChange={setQuoteApproverName} />
+                  <TextField label="Jabatan/peran" value={quoteApproverRole} onChange={setQuoteApproverRole} />
+                  <TextField label="Tanggal TTD" type="date" value={quoteApprovedAt} onChange={setQuoteApprovedAt} />
+                  <label>
+                    <span className="label">Catatan internal</span>
+                    <textarea
+                      className="field min-h-24"
+                      value={quoteApprovalNote}
+                      onChange={(event) => setQuoteApprovalNote(event.target.value)}
+                    />
+                  </label>
+                </div>
+              </details>
 
-              <section className="panel space-y-3 p-5">
-                <h2 className="text-lg font-bold tracking-normal">Follow-up Owner</h2>
-                <label>
-                  <span className="label">Status follow-up</span>
-                  <select
-                    className="field"
-                    value={quoteFollowUpStatus}
-                    onChange={(event) => setQuoteFollowUpStatus(event.target.value as QuoteFollowUpStatus)}
-                  >
-                    {QUOTE_FOLLOW_UP_STATUSES.map((option) => (
-                      <option key={option} value={option}>
-                        {QUOTE_FOLLOW_UP_STATUS_LABEL[option]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <TextField label="PIC/owner" value={quoteFollowUpOwnerName} onChange={setQuoteFollowUpOwnerName} />
-                <TextField label="Next action" value={quoteFollowUpNextAction} onChange={setQuoteFollowUpNextAction} />
-                <TextField label="Tanggal follow-up" type="date" value={quoteFollowUpDueDate} onChange={setQuoteFollowUpDueDate} />
-                <TextField
-                  label="Kontak terakhir"
-                  type="date"
-                  value={quoteFollowUpLastContactAt}
-                  onChange={setQuoteFollowUpLastContactAt}
-                />
-                <label>
-                  <span className="label">Catatan follow-up</span>
-                  <textarea
-                    className="field min-h-24"
-                    value={quoteFollowUpNote}
-                    onChange={(event) => setQuoteFollowUpNote(event.target.value)}
+              <details
+                className="rounded-lg border border-slate-200 bg-slate-50 p-3"
+                open={quoteFollowUpOpen}
+                onToggle={(event) => setQuoteFollowUpOpen(event.currentTarget.open)}
+              >
+                <summary className="cursor-pointer text-sm font-bold text-slate-700">
+                  Follow-up Owner - {QUOTE_FOLLOW_UP_STATUS_LABEL[quoteFollowUpStatus]}
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <label>
+                    <span className="label">Status follow-up</span>
+                    <select
+                      className="field"
+                      value={quoteFollowUpStatus}
+                      onChange={(event) => setQuoteFollowUpStatus(event.target.value as QuoteFollowUpStatus)}
+                    >
+                      {QUOTE_FOLLOW_UP_STATUSES.map((option) => (
+                        <option key={option} value={option}>
+                          {QUOTE_FOLLOW_UP_STATUS_LABEL[option]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <TextField label="PIC/owner" value={quoteFollowUpOwnerName} onChange={setQuoteFollowUpOwnerName} />
+                  <TextField label="Next action" value={quoteFollowUpNextAction} onChange={setQuoteFollowUpNextAction} />
+                  <TextField label="Tanggal follow-up" type="date" value={quoteFollowUpDueDate} onChange={setQuoteFollowUpDueDate} />
+                  <TextField
+                    label="Kontak terakhir"
+                    type="date"
+                    value={quoteFollowUpLastContactAt}
+                    onChange={setQuoteFollowUpLastContactAt}
                   />
-                </label>
-              </section>
-            </>
+                  <label>
+                    <span className="label">Catatan follow-up</span>
+                    <textarea
+                      className="field min-h-24"
+                      value={quoteFollowUpNote}
+                      onChange={(event) => setQuoteFollowUpNote(event.target.value)}
+                    />
+                  </label>
+                </div>
+              </details>
+            </section>
           ) : null}
 
           {type === 'invoice' && !existingDocument ? (

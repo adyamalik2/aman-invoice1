@@ -7,8 +7,8 @@ interface BottomNavProps {
 
 export function BottomNav({ active, onChange }: BottomNavProps) {
   return (
-    <nav className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur md:hidden">
-      <div className="mx-auto grid max-w-3xl grid-cols-5">
+    <nav className="fixed inset-x-0 bottom-0 z-30 bg-white/95 shadow-[0_-8px_24px_rgba(15,23,42,0.08)] backdrop-blur md:hidden">
+      <div className="mx-auto grid max-w-3xl grid-cols-5 gap-1 px-3 py-2">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon
           const isActive = item.id === active
@@ -17,8 +17,8 @@ export function BottomNav({ active, onChange }: BottomNavProps) {
             <button
               key={item.id}
               type="button"
-              className={`flex min-h-16 flex-col items-center justify-center gap-1 text-[11px] font-semibold transition ${
-                isActive ? 'text-brand-700' : 'text-slate-500'
+              className={`flex min-h-16 flex-col items-center justify-center gap-1 rounded-lg text-[11px] font-semibold transition ${
+                isActive ? 'bg-brand-50 text-brand-700 shadow-sm' : 'text-slate-500 hover:bg-slate-50'
               }`}
               onClick={() => onChange(item.id)}
             >
