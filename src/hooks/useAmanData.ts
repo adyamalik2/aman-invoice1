@@ -59,31 +59,38 @@ export function useAmanData() {
   const [payments, setPayments] = useState<Payment[]>([])
   const [reminderLogs, setReminderLogs] = useState<ReminderLog[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
 
   const reload = useCallback(async () => {
     setLoading(true)
-    const [profile, customerRows, itemRows, documentRows, paymentRows, reminderRows] = await Promise.all([
-      ensureBusinessProfile(),
-      db.customers.orderBy('updatedAt').reverse().toArray(),
-      db.items.orderBy('updatedAt').reverse().toArray(),
-      db.documents.orderBy('updatedAt').reverse().toArray(),
-      db.payments.orderBy('createdAt').reverse().toArray(),
-      db.reminderLogs.orderBy('createdAt').reverse().toArray(),
-    ])
-    const hydratedDocuments = documentRows.map((document) =>
-      applyPaymentsToDocument(
-        document,
-        paymentRows.filter((payment) => payment.documentId === document.id),
-      ),
-    )
+    setError('')
+    try {
+      const [profile, customerRows, itemRows, documentRows, paymentRows, reminderRows] = await Promise.all([
+        ensureBusinessProfile(),
+        db.customers.orderBy('updatedAt').reverse().toArray(),
+        db.items.orderBy('updatedAt').reverse().toArray(),
+        db.documents.orderBy('updatedAt').reverse().toArray(),
+        db.payments.orderBy('createdAt').reverse().toArray(),
+        db.reminderLogs.orderBy('createdAt').reverse().toArray(),
+      ])
+      const hydratedDocuments = documentRows.map((document) =>
+        applyPaymentsToDocument(
+          document,
+          paymentRows.filter((payment) => payment.documentId === document.id),
+        ),
+      )
 
-    setBusinessProfile(profile)
-    setCustomers(customerRows)
-    setItems(itemRows)
-    setDocuments(hydratedDocuments)
-    setPayments(paymentRows)
-    setReminderLogs(reminderRows)
-    setLoading(false)
+      setBusinessProfile(profile)
+      setCustomers(customerRows)
+      setItems(itemRows)
+      setDocuments(hydratedDocuments)
+      setPayments(paymentRows)
+      setReminderLogs(reminderRows)
+    } catch (reloadError) {
+      setError(reloadError instanceof Error ? reloadError.message : 'Data lokal gagal dimuat.')
+    } finally {
+      setLoading(false)
+    }
   }, [])
 
   useEffect(() => {
@@ -559,6 +566,7 @@ export function useAmanData() {
     customers,
     documents,
     duplicateDocument,
+    error,
     items,
     loading,
     payments,
