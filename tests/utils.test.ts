@@ -10,6 +10,11 @@ import {
 } from '../src/utils/calculations'
 import { buildCloudPackageJson, getCloudPackageFilename } from '../src/utils/cloudPackage'
 import {
+  buildBackupPayloadFromCloudDocument,
+  buildCloudBackupDocument,
+  getCloudRestoreSummary,
+} from '../src/utils/cloudBackup'
+import {
   getQuoteStatusAfterSourceInvoiceDelete,
   prepareDocumentForSave,
   prepareDuplicatedDocument,
@@ -583,6 +588,37 @@ describe('export and share helpers', () => {
     })
     expect(parsed.backup.version).toBe('aman-invoice-v1')
     expect(getCloudPackageFilename('2026-06-01')).toBe('aman-invoice-cloud-package-2026-06-01.json')
+  })
+
+  it('builds manual cloud backup payloads and restore summaries from local backup data', () => {
+    const profile = createEmptyBusinessProfile()
+    const backup = createBackupPayload(profile, [customer()], [], [invoice()], [payment(300000)], [reminderLog()])
+    const cloudBackup = buildCloudBackupDocument(
+      backup,
+      {
+        displayName: 'Aman Owner',
+        email: 'owner@example.test',
+        photoURL: null,
+        uid: 'owner_001',
+      },
+      '1.2.0',
+      '2026-06-01T00:00:00.000Z',
+      '2026-06-02T00:00:00.000Z',
+    )
+    const summary = getCloudRestoreSummary(cloudBackup)
+    const restoredBackup = buildBackupPayloadFromCloudDocument(cloudBackup)
+
+    expect(cloudBackup.backupVersion).toBe('aman-invoice-v1')
+    expect(cloudBackup.user.uid).toBe('owner_001')
+    expect(summary.updatedAt).toBe('2026-06-02T00:00:00.000Z')
+    expect(summary.counts).toMatchObject({
+      customers: 1,
+      documents: 1,
+      payments: 1,
+      reminderLogs: 1,
+    })
+    expect(restoredBackup.version).toBe('aman-invoice-v1')
+    expect(restoredBackup.data.documents[0].number).toBe('INV-2026-0001')
   })
 })
 

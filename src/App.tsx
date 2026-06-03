@@ -46,6 +46,18 @@ import { DocumentPreview } from './components/DocumentPreview'
 import { EmptyState } from './components/EmptyState'
 import { StatusBadge } from './components/StatusBadge'
 import {
+  getCloudBackup,
+  getFriendlyCloudError,
+  saveCloudBackup,
+} from './services/cloudBackupService'
+import {
+  completeGoogleRedirectLogin,
+  getFriendlyAuthError,
+  listenCloudAuthState,
+  loginWithGoogle,
+  logoutGoogle,
+} from './services/firebaseAuth'
+import {
   DOCUMENT_LABEL,
   DOCUMENT_TEMPLATE_LABEL,
   APP_NAME,
@@ -79,6 +91,11 @@ import type {
 } from './types'
 import { calculateTotals } from './utils/calculations'
 import { buildCloudPackageJson, getCloudPackageFilename } from './utils/cloudPackage'
+import {
+  buildBackupPayloadFromCloudDocument,
+  getCloudRestoreSummary,
+  type CloudBackupUser,
+} from './utils/cloudBackup'
 import {
   buildCustomerStatementCsv,
   buildCustomerStatementJson,
@@ -141,6 +158,8 @@ const APP_VERSION = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __A
 const APP_RELEASE_STATUS = 'Beta / Release Candidate'
 const SUPPORT_WHATSAPP_PHONE = '082210768038'
 const APP_WEBSITE_URL = 'https://amandigital.web.id/aman-invoice1/'
+const LAST_CLOUD_BACKUP_KEY = 'amanInvoice:lastCloudBackupAt'
+const LAST_CLOUD_RESTORE_KEY = 'amanInvoice:lastCloudRestoreAt'
 const SUPPORT_MESSAGES = {
   feedback: 'Halo AMAN Digital, saya ingin memberi feedback untuk AMAN Invoice:\n\n',
   bug: [
@@ -249,11 +268,20 @@ function App() {
   } | null>(null)
   const [pendingRestore, setPendingRestore] = useState<BackupPayload | null>(null)
   const [toast, setToast] = useState<Toast>(null)
+  const [cloudUser, setCloudUser] = useState<CloudBackupUser | null>(null)
+  const [cloudAuthReady, setCloudAuthReady] = useState(false)
+  const [cloudBusy, setCloudBusy] = useState(false)
   const [lastBackupAt, setLastBackupAt] = useState(
     () => localStorage.getItem('amanInvoice:lastBackupAt') || '',
   )
   const [lastRestoreAt, setLastRestoreAt] = useState(
     () => localStorage.getItem('amanInvoice:lastRestoreAt') || '',
+  )
+  const [lastCloudBackupAt, setLastCloudBackupAt] = useState(
+    () => localStorage.getItem(LAST_CLOUD_BACKUP_KEY) || '',
+  )
+  const [lastCloudRestoreAt, setLastCloudRestoreAt] = useState(
+    () => localStorage.getItem(LAST_CLOUD_RESTORE_KEY) || '',
   )
 
   const businessProfile = data.businessProfile || createEmptyBusinessProfile()
@@ -299,6 +327,20 @@ function App() {
     setToast({ message, type })
     window.setTimeout(() => setToast(null), 3200)
   }
+
+  useEffect(() => {
+    const unsubscribe = listenCloudAuthState((user) => {
+      setCloudUser(user)
+      setCloudAuthReady(true)
+    })
+
+    void completeGoogleRedirectLogin().catch((error) => {
+      setToast({ message: getFriendlyAuthError(error), type: 'error' })
+      window.setTimeout(() => setToast(null), 3200)
+    })
+
+    return unsubscribe
+  }, [])
 
   const navigate = (target: MainScreen) => {
     setScreen(target)
@@ -372,6 +414,104 @@ function App() {
       notify(getExportMessage('Paket cloud JSON', result))
     } catch {
       notify('Paket cloud JSON gagal dibuat.', 'error')
+    }
+  }
+
+  const handleCloudLogin = async () => {
+    try {
+      setCloudBusy(true)
+      const user = await loginWithGoogle()
+      if (user) {
+        setCloudUser(user)
+        notify(`Login sebagai ${user.email || user.displayName || 'akun Google'}.`)
+      } else {
+        notify('Mengarahkan ke Google Login.')
+      }
+    } catch (error) {
+      notify(getFriendlyAuthError(error), 'error')
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
+  const handleCloudLogout = async () => {
+    try {
+      setCloudBusy(true)
+      await logoutGoogle()
+      setCloudUser(null)
+      notify('Keluar dari Google berhasil.')
+    } catch (error) {
+      notify(getFriendlyAuthError(error), 'error')
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
+  const handleCloudBackup = async () => {
+    if (!cloudUser) {
+      notify('Login Google dulu untuk backup cloud.', 'error')
+      return
+    }
+
+    if (!data.businessProfile) return
+
+    try {
+      setCloudBusy(true)
+      const cloudBackup = await saveCloudBackup(createCurrentBackupPayload(), cloudUser, APP_VERSION)
+      localStorage.setItem(LAST_CLOUD_BACKUP_KEY, cloudBackup.updatedAt)
+      setLastCloudBackupAt(cloudBackup.updatedAt)
+      notify('Backup cloud berhasil disimpan.')
+    } catch (error) {
+      notify(getFriendlyCloudError(error), 'error')
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
+  const handleCloudRestore = async () => {
+    if (!cloudUser) {
+      notify('Login Google dulu untuk restore cloud.', 'error')
+      return
+    }
+
+    try {
+      setCloudBusy(true)
+      const cloudBackup = await getCloudBackup(cloudUser)
+      if (!cloudBackup) {
+        notify('Cloud backup belum ada.', 'error')
+        return
+      }
+
+      const summary = getCloudRestoreSummary(cloudBackup)
+      const confirmed = window.confirm(
+        [
+          'Restore backup cloud akan menimpa data lokal setelah snapshot data lama dibuat.',
+          '',
+          `Backup terakhir: ${formatDate(summary.updatedAt.slice(0, 10))}`,
+          `Pelanggan: ${summary.counts.customers}`,
+          `Item: ${summary.counts.items}`,
+          `Dokumen: ${summary.counts.documents}`,
+          `Pembayaran: ${summary.counts.payments}`,
+          '',
+          'Lanjutkan restore dari cloud?',
+        ].join('\n'),
+      )
+
+      if (!confirmed) return
+
+      await handleBeforeRestoreSnapshot()
+      await data.restoreBackup(buildBackupPayloadFromCloudDocument(cloudBackup))
+      const restoredAt = localStorage.getItem('amanInvoice:lastRestoreAt') || nowISO()
+      const cloudRestoredAt = nowISO()
+      localStorage.setItem(LAST_CLOUD_RESTORE_KEY, cloudRestoredAt)
+      setLastRestoreAt(restoredAt)
+      setLastCloudRestoreAt(cloudRestoredAt)
+      notify('Restore cloud berhasil. Snapshot data lama sudah dibuat.')
+      navigate('home')
+    } catch (error) {
+      notify(getFriendlyCloudError(error), 'error')
+    } finally {
+      setCloudBusy(false)
     }
   }
 
@@ -575,9 +715,18 @@ function App() {
           dataSafetyReport={dataSafetyReport}
           documentCount={activeDocuments.length}
           lastBackupAt={lastBackupAt}
+          lastCloudBackupAt={lastCloudBackupAt}
+          lastCloudRestoreAt={lastCloudRestoreAt}
           lastRestoreAt={lastRestoreAt}
+          cloudAuthReady={cloudAuthReady}
+          cloudBusy={cloudBusy}
+          cloudUser={cloudUser}
           onBackup={handleBackup}
+          onCloudBackup={handleCloudBackup}
+          onCloudLogin={handleCloudLogin}
           onCloudPackage={handleCloudPackage}
+          onCloudRestore={handleCloudRestore}
+          onCloudLogout={handleCloudLogout}
           onExportSafetyReport={handleExportDataSafetyReport}
           onRestore={handleRestore}
           saveBusinessProfile={data.saveBusinessProfile}
@@ -2068,21 +2217,39 @@ function SettingsScreen({
   dataSafetyReport,
   documentCount,
   lastBackupAt,
+  lastCloudBackupAt,
+  lastCloudRestoreAt,
   lastRestoreAt,
+  cloudAuthReady,
+  cloudBusy,
+  cloudUser,
   onBackup,
+  onCloudBackup,
+  onCloudLogin,
   onCloudPackage,
+  onCloudRestore,
+  onCloudLogout,
   onExportSafetyReport,
   onRestore,
   saveBusinessProfile,
 }: {
   businessProfile: BusinessProfile
+  cloudAuthReady: boolean
+  cloudBusy: boolean
+  cloudUser: CloudBackupUser | null
   customerCount: number
   dataSafetyReport: ReturnType<typeof getDataSafetyReport>
   documentCount: number
   lastBackupAt: string
+  lastCloudBackupAt: string
+  lastCloudRestoreAt: string
   lastRestoreAt: string
   onBackup: () => Promise<void>
+  onCloudBackup: () => Promise<void>
+  onCloudLogin: () => Promise<void>
+  onCloudLogout: () => Promise<void>
   onCloudPackage: () => Promise<void>
+  onCloudRestore: () => Promise<void>
   onExportSafetyReport: () => Promise<void>
   onRestore: (event: ChangeEvent<HTMLInputElement>) => void
   saveBusinessProfile: (profile: BusinessProfile) => Promise<void>
@@ -2331,6 +2498,18 @@ function SettingsScreen({
           onExportReport={onExportSafetyReport}
         />
 
+        <CloudBackupPanel
+          authReady={cloudAuthReady}
+          busy={cloudBusy}
+          lastCloudBackupAt={lastCloudBackupAt}
+          lastCloudRestoreAt={lastCloudRestoreAt}
+          user={cloudUser}
+          onBackup={onCloudBackup}
+          onLogin={onCloudLogin}
+          onLogout={onCloudLogout}
+          onRestore={onCloudRestore}
+        />
+
         <LaunchReadinessPanel items={launchReadinessItems} score={launchReadinessScore} />
 
         <ProCloudPanel
@@ -2426,6 +2605,99 @@ function SafetyMetric({ label, value }: { label: string; value: number }) {
   )
 }
 
+function CloudBackupPanel({
+  authReady,
+  busy,
+  lastCloudBackupAt,
+  lastCloudRestoreAt,
+  onBackup,
+  onLogin,
+  onLogout,
+  onRestore,
+  user,
+}: {
+  authReady: boolean
+  busy: boolean
+  lastCloudBackupAt: string
+  lastCloudRestoreAt: string
+  onBackup: () => Promise<void>
+  onLogin: () => Promise<void>
+  onLogout: () => Promise<void>
+  onRestore: () => Promise<void>
+  user: CloudBackupUser | null
+}) {
+  const accountLabel = user?.email || user?.displayName || 'akun Google'
+  const backupLabel = lastCloudBackupAt ? formatDate(lastCloudBackupAt.slice(0, 10)) : 'Cloud backup belum ada'
+  const restoreLabel = lastCloudRestoreAt ? formatDate(lastCloudRestoreAt.slice(0, 10)) : 'Belum pernah restore cloud'
+  const disabled = busy || !authReady
+
+  return (
+    <section className="panel p-5">
+      <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
+        <Cloud className="h-5 w-5 text-brand-700" aria-hidden="true" />
+        Cloud Backup
+      </h2>
+      <p className="mt-2 text-sm text-slate-500">
+        Login Google untuk backup dan restore manual. Fitur cloud masih beta, backup lokal JSON tetap disarankan.
+      </p>
+      <div className="mt-4 space-y-2 text-sm">
+        <div className="rounded-lg bg-slate-50 p-3">
+          <p className="font-semibold text-slate-500">Status</p>
+          <p className="mt-1 font-bold text-slate-900">
+            {!authReady ? 'Memeriksa login...' : user ? `Login sebagai ${accountLabel}` : 'Belum login'}
+          </p>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="rounded-lg bg-slate-50 p-3">
+            <p className="font-semibold text-slate-500">Backup cloud terakhir</p>
+            <p className="mt-1 font-bold text-slate-900">{backupLabel}</p>
+          </div>
+          <div className="rounded-lg bg-slate-50 p-3">
+            <p className="font-semibold text-slate-500">Restore cloud terakhir</p>
+            <p className="mt-1 font-bold text-slate-900">{restoreLabel}</p>
+          </div>
+        </div>
+      </div>
+      <div className="mt-4 grid gap-2">
+        {user ? (
+          <button type="button" className="btn btn-secondary w-full" disabled={disabled} onClick={() => void onLogout()}>
+            <Users className="h-4 w-4" aria-hidden="true" />
+            Keluar
+          </button>
+        ) : (
+          <button type="button" className="btn btn-primary w-full" disabled={disabled} onClick={() => void onLogin()}>
+            <UserPlus className="h-4 w-4" aria-hidden="true" />
+            Masuk Google
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn btn-primary w-full"
+          disabled={disabled || !user}
+          onClick={() => void onBackup()}
+        >
+          <Download className="h-4 w-4" aria-hidden="true" />
+          Backup ke Cloud
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary w-full"
+          disabled={disabled || !user}
+          onClick={() => void onRestore()}
+        >
+          <Upload className="h-4 w-4" aria-hidden="true" />
+          Restore dari Cloud
+        </button>
+      </div>
+      {!user && authReady ? (
+        <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-700">
+          Login dulu sebelum memakai backup atau restore cloud.
+        </p>
+      ) : null}
+    </section>
+  )
+}
+
 function LaunchReadinessPanel({
   items,
   score,
@@ -2494,7 +2766,7 @@ function ProCloudPanel({
           <div>
             <p className="font-bold">Mode lokal aktif</p>
             <p className="mt-1 text-sm text-slate-500">
-              Data tetap di perangkat. Cloud sync disiapkan sebagai jalur Pro tanpa mengirim data di MVP ini.
+              Data utama tetap di perangkat. Backup cloud manual tersedia, sedangkan sinkron otomatis belum aktif.
             </p>
           </div>
         </div>
@@ -2514,7 +2786,7 @@ function ProCloudPanel({
         </div>
         <div className="flex items-center justify-between rounded-lg bg-slate-50 p-3">
           <span className="font-semibold text-slate-600">Rencana Pro</span>
-          <span className="font-bold text-slate-700">Backup cloud, multi perangkat</span>
+          <span className="font-bold text-slate-700">Sinkron multi perangkat</span>
         </div>
       </div>
       <button type="button" className="btn btn-secondary mt-4 w-full" onClick={() => void onCloudPackage()}>
