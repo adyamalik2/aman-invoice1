@@ -1,8 +1,10 @@
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication'
 import { Capacitor } from '@capacitor/core'
 import {
   GoogleAuthProvider,
   getRedirectResult,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -34,6 +36,7 @@ export const listenCloudAuthState = (
 
 export const completeGoogleRedirectLogin = async (): Promise<CloudBackupUser | null> => {
   if (!isFirebaseConfigured || !firebaseAuth) return null
+  if (Capacitor.isNativePlatform()) return null
 
   const result = await getRedirectResult(firebaseAuth)
   return result?.user ? mapFirebaseUser(result.user) : null
@@ -44,9 +47,16 @@ export const loginWithGoogle = async (): Promise<CloudBackupUser | null> => {
     throw new Error('Firebase Web config belum lengkap. Isi .env.local lalu build ulang aplikasi.')
   }
 
-  if (Capacitor.getPlatform() === 'android') {
-    await signInWithRedirect(firebaseAuth, googleProvider)
-    return null
+  if (Capacitor.isNativePlatform()) {
+    const nativeResult = await FirebaseAuthentication.signInWithGoogle()
+    const idToken = nativeResult.credential?.idToken
+    if (!idToken) {
+      throw new Error('Login Google native gagal mengambil credential. Coba login ulang.')
+    }
+
+    const credential = GoogleAuthProvider.credential(idToken)
+    const result = await signInWithCredential(firebaseAuth, credential)
+    return mapFirebaseUser(result.user)
   }
 
   try {
@@ -65,6 +75,9 @@ export const loginWithGoogle = async (): Promise<CloudBackupUser | null> => {
 
 export const logoutGoogle = async (): Promise<void> => {
   if (!isFirebaseConfigured || !firebaseAuth) return
+  if (Capacitor.isNativePlatform()) {
+    await FirebaseAuthentication.signOut()
+  }
   await signOut(firebaseAuth)
 }
 
@@ -73,6 +86,7 @@ export const getFriendlyAuthError = (error: unknown): string => {
 
   if (code.includes('popup-closed-by-user')) return 'Login Google dibatalkan.'
   if (code.includes('api-key-not-valid')) return 'Firebase API key tidak valid. Periksa konfigurasi Firebase Web lalu restart dev server.'
+  if (code.includes('missing-initial-state')) return 'Login redirect Android gagal. Update APK ke build terbaru yang memakai login native.'
   if (code.includes('unauthorized-domain')) return 'Domain aplikasi belum diizinkan di Firebase Auth.'
   if (code.includes('network')) return 'Login Google gagal. Periksa koneksi internet.'
 

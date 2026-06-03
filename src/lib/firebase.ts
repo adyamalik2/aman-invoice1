@@ -1,5 +1,6 @@
+import { Capacitor } from '@capacitor/core'
 import { initializeApp, getApps, type FirebaseApp, type FirebaseOptions } from 'firebase/app'
-import { getAuth, type Auth } from 'firebase/auth'
+import { getAuth, indexedDBLocalPersistence, initializeAuth, type Auth } from 'firebase/auth'
 import { getFirestore, type Firestore } from 'firebase/firestore'
 
 const readEnvValue = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
@@ -42,5 +43,19 @@ const firebaseApp: FirebaseApp | null = firebaseConfig
   ? getApps()[0] || initializeApp(firebaseConfig)
   : null
 
-export const firebaseAuth: Auth | null = firebaseApp ? getAuth(firebaseApp) : null
+const createFirebaseAuth = (app: FirebaseApp): Auth => {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      return initializeAuth(app, {
+        persistence: indexedDBLocalPersistence,
+      })
+    } catch {
+      return getAuth(app)
+    }
+  }
+
+  return getAuth(app)
+}
+
+export const firebaseAuth: Auth | null = firebaseApp ? createFirebaseAuth(firebaseApp) : null
 export const firebaseDb: Firestore | null = firebaseApp ? getFirestore(firebaseApp) : null

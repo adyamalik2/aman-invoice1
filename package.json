@@ -18,6 +18,7 @@
     "android:verify-release": "powershell -ExecutionPolicy Bypass -File scripts/verify-release-apk.ps1"
   },
   "dependencies": {
+    "@capacitor-firebase/authentication": "^8.2.0",
     "@capacitor/core": "^8.3.4",
     "@capacitor/filesystem": "^8.1.2",
     "@capacitor/share": "^8.0.1",
