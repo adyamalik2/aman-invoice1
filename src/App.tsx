@@ -47,6 +47,8 @@ import { EmptyState } from './components/EmptyState'
 import { StatusBadge } from './components/StatusBadge'
 import {
   getCloudBackup,
+  getCloudBackupHistory,
+  getCloudBackupHistoryItem,
   getFriendlyCloudError,
   saveCloudBackup,
 } from './services/cloudBackupService'
@@ -92,9 +94,14 @@ import type {
 import { calculateTotals } from './utils/calculations'
 import { buildCloudPackageJson, getCloudPackageFilename } from './utils/cloudPackage'
 import {
+  buildCloudBackupSummary,
   buildBackupPayloadFromCloudDocument,
   getCloudRestoreSummary,
+  type CloudBackupDocument,
+  type CloudBackupHistoryDocument,
+  type CloudBackupSummary,
   type CloudBackupUser,
+  type CloudRestoreSummary,
 } from './utils/cloudBackup'
 import {
   buildCustomerStatementCsv,
@@ -271,6 +278,9 @@ function App() {
   const [cloudUser, setCloudUser] = useState<CloudBackupUser | null>(null)
   const [cloudAuthReady, setCloudAuthReady] = useState(false)
   const [cloudBusy, setCloudBusy] = useState(false)
+  const [cloudBackupSummary, setCloudBackupSummary] = useState<CloudRestoreSummary | null>(null)
+  const [cloudBackupHistory, setCloudBackupHistory] = useState<CloudBackupHistoryDocument[]>([])
+  const [cloudHistoryLoaded, setCloudHistoryLoaded] = useState(false)
   const [lastBackupAt, setLastBackupAt] = useState(
     () => localStorage.getItem('amanInvoice:lastBackupAt') || '',
   )
@@ -368,6 +378,68 @@ function App() {
       data.reminderLogs,
     )
 
+  const localCloudSummary = useMemo(
+    () =>
+      buildCloudBackupSummary({
+        businessProfile,
+        customers: data.customers,
+        documents: data.documents,
+        items: data.items,
+        payments: data.payments,
+        reminderLogs: data.reminderLogs,
+      }),
+    [businessProfile, data.customers, data.documents, data.items, data.payments, data.reminderLogs],
+  )
+
+  useEffect(() => {
+    if (!cloudUser) {
+      setCloudBackupSummary(null)
+      setCloudBackupHistory([])
+      setCloudHistoryLoaded(false)
+      return
+    }
+
+    let cancelled = false
+
+    const loadCloudBackupState = async () => {
+      try {
+        setCloudHistoryLoaded(false)
+        const [mainBackup, history] = await Promise.all([
+          getCloudBackup(cloudUser),
+          getCloudBackupHistory(cloudUser),
+        ])
+
+        if (cancelled) return
+
+        setCloudBackupSummary(mainBackup ? getCloudRestoreSummary(mainBackup) : null)
+        setCloudBackupHistory(history)
+        setCloudHistoryLoaded(true)
+
+        if (mainBackup) {
+          localStorage.setItem(LAST_CLOUD_BACKUP_KEY, mainBackup.updatedAt)
+          setLastCloudBackupAt(mainBackup.updatedAt)
+        } else {
+          localStorage.removeItem(LAST_CLOUD_BACKUP_KEY)
+          setLastCloudBackupAt('')
+        }
+      } catch (error) {
+        if (cancelled) return
+
+        setCloudBackupSummary(null)
+        setCloudBackupHistory([])
+        setCloudHistoryLoaded(true)
+        setToast({ message: getFriendlyCloudError(error), type: 'error' })
+        window.setTimeout(() => setToast(null), 3200)
+      }
+    }
+
+    void loadCloudBackupState()
+
+    return () => {
+      cancelled = true
+    }
+  }, [cloudUser])
+
   const getExportMessage = (label: string, result: 'downloaded' | 'saved') =>
     result === 'saved' ? `${label} disimpan di Documents/aman-invoice.` : `${label} berhasil dibuat.`
 
@@ -457,15 +529,56 @@ function App() {
 
     try {
       setCloudBusy(true)
-      const cloudBackup = await saveCloudBackup(createCurrentBackupPayload(), cloudUser, APP_VERSION)
-      localStorage.setItem(LAST_CLOUD_BACKUP_KEY, cloudBackup.updatedAt)
-      setLastCloudBackupAt(cloudBackup.updatedAt)
-      notify('Backup cloud berhasil disimpan.')
+      const cloudBackupResult = await saveCloudBackup(createCurrentBackupPayload(), cloudUser, APP_VERSION)
+      localStorage.setItem(LAST_CLOUD_BACKUP_KEY, cloudBackupResult.mainBackup.updatedAt)
+      setLastCloudBackupAt(cloudBackupResult.mainBackup.updatedAt)
+      setCloudBackupSummary(getCloudRestoreSummary(cloudBackupResult.mainBackup))
+      setCloudBackupHistory((history) => [
+        cloudBackupResult.historyBackup,
+        ...history.filter((item) => item.id !== cloudBackupResult.historyBackup.id),
+      ].slice(0, 5))
+      setCloudHistoryLoaded(true)
+      notify('Backup cloud berhasil disimpan dan riwayat backup diperbarui.')
     } catch (error) {
       notify(getFriendlyCloudError(error), 'error')
     } finally {
       setCloudBusy(false)
     }
+  }
+
+  const restoreCloudBackupDocument = async (
+    cloudBackup: CloudBackupDocument | CloudBackupHistoryDocument,
+    restoreLabel: string,
+  ) => {
+    const summary = getCloudRestoreSummary(cloudBackup)
+    const confirmed = window.confirm(
+      [
+        `${restoreLabel} akan menimpa data lokal setelah snapshot data lama dibuat.`,
+        '',
+        `Backup: ${formatDate(summary.updatedAt.slice(0, 10))}`,
+        `Pelanggan: ${summary.counts.customers}`,
+        `Item: ${summary.counts.items}`,
+        `Dokumen: ${summary.counts.documents}`,
+        `Pembayaran: ${summary.counts.payments}`,
+        '',
+        'Lanjutkan restore dari cloud?',
+      ].join('\n'),
+    )
+
+    if (!confirmed) return false
+
+    await handleBeforeRestoreSnapshot()
+    await data.restoreBackup(buildBackupPayloadFromCloudDocument(cloudBackup))
+    const restoredAt = localStorage.getItem('amanInvoice:lastRestoreAt') || nowISO()
+    const cloudRestoredAt = nowISO()
+    localStorage.setItem(LAST_CLOUD_RESTORE_KEY, cloudRestoredAt)
+    setLastRestoreAt(restoredAt)
+    setLastCloudRestoreAt(cloudRestoredAt)
+    setCloudBackupSummary(summary)
+    notify('Restore cloud berhasil. Snapshot data lama sudah dibuat.')
+    navigate('home')
+
+    return true
   }
 
   const handleCloudRestore = async () => {
@@ -482,32 +595,29 @@ function App() {
         return
       }
 
-      const summary = getCloudRestoreSummary(cloudBackup)
-      const confirmed = window.confirm(
-        [
-          'Restore backup cloud akan menimpa data lokal setelah snapshot data lama dibuat.',
-          '',
-          `Backup terakhir: ${formatDate(summary.updatedAt.slice(0, 10))}`,
-          `Pelanggan: ${summary.counts.customers}`,
-          `Item: ${summary.counts.items}`,
-          `Dokumen: ${summary.counts.documents}`,
-          `Pembayaran: ${summary.counts.payments}`,
-          '',
-          'Lanjutkan restore dari cloud?',
-        ].join('\n'),
-      )
+      await restoreCloudBackupDocument(cloudBackup, 'Restore backup cloud utama')
+    } catch (error) {
+      notify(getFriendlyCloudError(error), 'error')
+    } finally {
+      setCloudBusy(false)
+    }
+  }
 
-      if (!confirmed) return
+  const handleCloudHistoryRestore = async (backupId: string) => {
+    if (!cloudUser) {
+      notify('Login Google dulu untuk restore cloud.', 'error')
+      return
+    }
 
-      await handleBeforeRestoreSnapshot()
-      await data.restoreBackup(buildBackupPayloadFromCloudDocument(cloudBackup))
-      const restoredAt = localStorage.getItem('amanInvoice:lastRestoreAt') || nowISO()
-      const cloudRestoredAt = nowISO()
-      localStorage.setItem(LAST_CLOUD_RESTORE_KEY, cloudRestoredAt)
-      setLastRestoreAt(restoredAt)
-      setLastCloudRestoreAt(cloudRestoredAt)
-      notify('Restore cloud berhasil. Snapshot data lama sudah dibuat.')
-      navigate('home')
+    try {
+      setCloudBusy(true)
+      const cloudBackup = await getCloudBackupHistoryItem(cloudUser, backupId)
+      if (!cloudBackup) {
+        notify('Backup history tidak ditemukan.', 'error')
+        return
+      }
+
+      await restoreCloudBackupDocument(cloudBackup, 'Restore dari backup history')
     } catch (error) {
       notify(getFriendlyCloudError(error), 'error')
     } finally {
@@ -714,15 +824,20 @@ function App() {
           customerCount={data.customers.length}
           dataSafetyReport={dataSafetyReport}
           documentCount={activeDocuments.length}
+          cloudBackupHistory={cloudBackupHistory}
+          cloudBackupSummary={cloudBackupSummary}
+          cloudHistoryLoaded={cloudHistoryLoaded}
           lastBackupAt={lastBackupAt}
           lastCloudBackupAt={lastCloudBackupAt}
           lastCloudRestoreAt={lastCloudRestoreAt}
           lastRestoreAt={lastRestoreAt}
+          localCloudSummary={localCloudSummary}
           cloudAuthReady={cloudAuthReady}
           cloudBusy={cloudBusy}
           cloudUser={cloudUser}
           onBackup={handleBackup}
           onCloudBackup={handleCloudBackup}
+          onCloudHistoryRestore={handleCloudHistoryRestore}
           onCloudLogin={handleCloudLogin}
           onCloudPackage={handleCloudPackage}
           onCloudRestore={handleCloudRestore}
@@ -2214,17 +2329,22 @@ function ReportsScreen({
 function SettingsScreen({
   businessProfile,
   customerCount,
+  cloudBackupHistory,
+  cloudBackupSummary,
+  cloudHistoryLoaded,
   dataSafetyReport,
   documentCount,
   lastBackupAt,
   lastCloudBackupAt,
   lastCloudRestoreAt,
   lastRestoreAt,
+  localCloudSummary,
   cloudAuthReady,
   cloudBusy,
   cloudUser,
   onBackup,
   onCloudBackup,
+  onCloudHistoryRestore,
   onCloudLogin,
   onCloudPackage,
   onCloudRestore,
@@ -2234,6 +2354,9 @@ function SettingsScreen({
   saveBusinessProfile,
 }: {
   businessProfile: BusinessProfile
+  cloudBackupHistory: CloudBackupHistoryDocument[]
+  cloudBackupSummary: CloudRestoreSummary | null
+  cloudHistoryLoaded: boolean
   cloudAuthReady: boolean
   cloudBusy: boolean
   cloudUser: CloudBackupUser | null
@@ -2244,8 +2367,10 @@ function SettingsScreen({
   lastCloudBackupAt: string
   lastCloudRestoreAt: string
   lastRestoreAt: string
+  localCloudSummary: CloudBackupSummary
   onBackup: () => Promise<void>
   onCloudBackup: () => Promise<void>
+  onCloudHistoryRestore: (backupId: string) => Promise<void>
   onCloudLogin: () => Promise<void>
   onCloudLogout: () => Promise<void>
   onCloudPackage: () => Promise<void>
@@ -2501,10 +2626,15 @@ function SettingsScreen({
         <CloudBackupPanel
           authReady={cloudAuthReady}
           busy={cloudBusy}
+          cloudBackupHistory={cloudBackupHistory}
+          cloudBackupSummary={cloudBackupSummary}
+          cloudHistoryLoaded={cloudHistoryLoaded}
           lastCloudBackupAt={lastCloudBackupAt}
           lastCloudRestoreAt={lastCloudRestoreAt}
+          localCloudSummary={localCloudSummary}
           user={cloudUser}
           onBackup={onCloudBackup}
+          onHistoryRestore={onCloudHistoryRestore}
           onLogin={onCloudLogin}
           onLogout={onCloudLogout}
           onRestore={onCloudRestore}
@@ -2608,9 +2738,14 @@ function SafetyMetric({ label, value }: { label: string; value: number }) {
 function CloudBackupPanel({
   authReady,
   busy,
+  cloudBackupHistory,
+  cloudBackupSummary,
+  cloudHistoryLoaded,
   lastCloudBackupAt,
   lastCloudRestoreAt,
+  localCloudSummary,
   onBackup,
+  onHistoryRestore,
   onLogin,
   onLogout,
   onRestore,
@@ -2618,18 +2753,42 @@ function CloudBackupPanel({
 }: {
   authReady: boolean
   busy: boolean
+  cloudBackupHistory: CloudBackupHistoryDocument[]
+  cloudBackupSummary: CloudRestoreSummary | null
+  cloudHistoryLoaded: boolean
   lastCloudBackupAt: string
   lastCloudRestoreAt: string
+  localCloudSummary: CloudBackupSummary
   onBackup: () => Promise<void>
+  onHistoryRestore: (backupId: string) => Promise<void>
   onLogin: () => Promise<void>
   onLogout: () => Promise<void>
   onRestore: () => Promise<void>
   user: CloudBackupUser | null
 }) {
   const accountLabel = user?.email || user?.displayName || 'akun Google'
-  const backupLabel = lastCloudBackupAt ? formatDate(lastCloudBackupAt.slice(0, 10)) : 'Cloud backup belum ada'
-  const restoreLabel = lastCloudRestoreAt ? formatDate(lastCloudRestoreAt.slice(0, 10)) : 'Belum pernah restore cloud'
+  const backupLabel = lastCloudBackupAt ? formatCloudBackupTime(lastCloudBackupAt) : 'Cloud backup belum ada'
+  const restoreLabel = lastCloudRestoreAt ? formatCloudBackupTime(lastCloudRestoreAt) : 'Belum pernah restore cloud'
   const disabled = busy || !authReady
+  const cloudSummary = cloudBackupSummary
+    ? {
+        customersCount: cloudBackupSummary.counts.customers,
+        documentsCount: cloudBackupSummary.counts.documents,
+        itemsCount: cloudBackupSummary.counts.items,
+        paymentsCount: cloudBackupSummary.counts.payments,
+      }
+    : null
+  const statusLabel = !authReady
+    ? 'Login'
+    : !user
+      ? 'Belum login'
+      : !cloudHistoryLoaded
+        ? 'Login'
+        : cloudBackupSummary
+          ? 'Backup tersedia'
+          : cloudBackupHistory.length
+            ? 'Cloud siap'
+            : 'Belum ada backup'
 
   return (
     <section className="panel p-5">
@@ -2642,10 +2801,15 @@ function CloudBackupPanel({
       </p>
       <div className="mt-4 space-y-2 text-sm">
         <div className="rounded-lg bg-slate-50 p-3">
-          <p className="font-semibold text-slate-500">Status</p>
-          <p className="mt-1 font-bold text-slate-900">
-            {!authReady ? 'Memeriksa login...' : user ? `Login sebagai ${accountLabel}` : 'Belum login'}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="font-semibold text-slate-500">Status sinkronisasi</p>
+              <p className="mt-1 font-bold text-slate-900">{statusLabel}</p>
+            </div>
+            <span className="rounded-full bg-brand-50 px-3 py-1 text-xs font-bold text-brand-700">
+              {user ? `Login sebagai ${accountLabel}` : authReady ? 'Offline cloud' : 'Memeriksa login'}
+            </span>
+          </div>
         </div>
         <div className="grid gap-2 sm:grid-cols-2">
           <div className="rounded-lg bg-slate-50 p-3">
@@ -2657,6 +2821,8 @@ function CloudBackupPanel({
             <p className="mt-1 font-bold text-slate-900">{restoreLabel}</p>
           </div>
         </div>
+        <CloudSummaryCards label="Data lokal saat ini" summary={localCloudSummary} />
+        <CloudSummaryCards label="Data cloud terakhir" summary={cloudSummary} />
       </div>
       <div className="mt-4 grid gap-2">
         {user ? (
@@ -2689,12 +2855,88 @@ function CloudBackupPanel({
           Restore dari Cloud
         </button>
       </div>
+      <div className="mt-5">
+        <h3 className="text-sm font-bold text-slate-900">Riwayat Backup</h3>
+        {!user ? (
+          <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
+            Login Google untuk melihat riwayat backup cloud.
+          </p>
+        ) : !cloudHistoryLoaded ? (
+          <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
+            Memuat riwayat backup cloud...
+          </p>
+        ) : cloudBackupHistory.length ? (
+          <div className="mt-3 space-y-2">
+            {cloudBackupHistory.map((backup) => (
+              <div key={backup.id} className="rounded-lg border border-slate-200 p-3 text-sm">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-slate-900">{formatCloudBackupTime(backup.updatedAt)}</p>
+                    <p className="mt-1 text-xs font-semibold text-slate-500">{backup.id}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary min-h-10 px-3 py-2 text-xs"
+                    disabled={disabled || !user}
+                    onClick={() => void onHistoryRestore(backup.id)}
+                  >
+                    <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                    Restore
+                  </button>
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <CloudMiniMetric label="Pelanggan" value={backup.summary.customersCount} />
+                  <CloudMiniMetric label="Item" value={backup.summary.itemsCount} />
+                  <CloudMiniMetric label="Dokumen" value={backup.summary.documentsCount} />
+                  <CloudMiniMetric label="Pembayaran" value={backup.summary.paymentsCount} />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
+            Belum ada riwayat backup cloud.
+          </p>
+        )}
+      </div>
       {!user && authReady ? (
         <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-700">
           Login dulu sebelum memakai backup atau restore cloud.
         </p>
       ) : null}
     </section>
+  )
+}
+
+function formatCloudBackupTime(value: string) {
+  if (!value) return 'Belum ada'
+  return `${formatDate(value.slice(0, 10))} ${value.slice(11, 16)}`
+}
+
+function CloudSummaryCards({ label, summary }: { label: string; summary: CloudBackupSummary | null }) {
+  return (
+    <div className="rounded-lg border border-slate-200 p-3">
+      <p className="text-sm font-bold text-slate-900">{label}</p>
+      {summary ? (
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <CloudMiniMetric label="Pelanggan" value={summary.customersCount} />
+          <CloudMiniMetric label="Item" value={summary.itemsCount} />
+          <CloudMiniMetric label="Dokumen" value={summary.documentsCount} />
+          <CloudMiniMetric label="Pembayaran" value={summary.paymentsCount} />
+        </div>
+      ) : (
+        <p className="mt-2 text-sm text-slate-500">Belum ada backup cloud.</p>
+      )}
+    </div>
+  )
+}
+
+function CloudMiniMetric({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="rounded-md bg-slate-50 p-2">
+      <p className="text-xs font-semibold text-slate-500">{label}</p>
+      <p className="mt-1 font-bold text-slate-900">{value}</p>
+    </div>
   )
 }
 

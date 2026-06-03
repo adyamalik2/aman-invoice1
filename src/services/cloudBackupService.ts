@@ -1,10 +1,13 @@
-import { doc, getDoc, setDoc } from 'firebase/firestore'
+import { collection, doc, getDoc, getDocs, limit, orderBy, query, setDoc } from 'firebase/firestore'
 import { firebaseDb, isFirebaseConfigured } from '../lib/firebase'
 import type { BackupPayload } from '../types'
 import {
   buildCloudBackupDocument,
+  buildCloudBackupHistoryDocument,
   isCloudBackupDocument,
+  isCloudBackupHistoryDocument,
   type CloudBackupDocument,
+  type CloudBackupHistoryDocument,
   type CloudBackupUser,
 } from '../utils/cloudBackup'
 
@@ -13,10 +16,29 @@ const getCloudBackupRef = (uid: string) => {
   return doc(firebaseDb, 'owners', uid, 'backups', 'main')
 }
 
-export const getCloudBackup = async (user: CloudBackupUser): Promise<CloudBackupDocument | null> => {
+const getCloudBackupHistoryCollection = (uid: string) => {
+  if (!firebaseDb) throw new Error('Firebase belum siap.')
+  return collection(firebaseDb, 'owners', uid, 'backupHistory')
+}
+
+const getCloudBackupHistoryRef = (uid: string, backupId: string) => {
+  if (!firebaseDb) throw new Error('Firebase belum siap.')
+  return doc(firebaseDb, 'owners', uid, 'backupHistory', backupId)
+}
+
+export interface CloudBackupSaveResult {
+  historyBackup: CloudBackupHistoryDocument
+  mainBackup: CloudBackupDocument
+}
+
+const assertFirebaseReady = () => {
   if (!isFirebaseConfigured || !firebaseDb) {
     throw new Error('Firebase Web config belum lengkap. Isi .env.local lalu build ulang aplikasi.')
   }
+}
+
+export const getCloudBackup = async (user: CloudBackupUser): Promise<CloudBackupDocument | null> => {
+  assertFirebaseReady()
 
   const snapshot = await getDoc(getCloudBackupRef(user.uid))
   if (!snapshot.exists()) return null
@@ -29,14 +51,60 @@ export const getCloudBackup = async (user: CloudBackupUser): Promise<CloudBackup
   return data
 }
 
+export const getCloudBackupHistory = async (
+  user: CloudBackupUser,
+  maxItems = 5,
+): Promise<CloudBackupHistoryDocument[]> => {
+  assertFirebaseReady()
+
+  const historyQuery = query(
+    getCloudBackupHistoryCollection(user.uid),
+    orderBy('updatedAt', 'desc'),
+    limit(maxItems),
+  )
+  const snapshot = await getDocs(historyQuery)
+
+  return snapshot.docs.map((historyDoc) => {
+    const data = {
+      ...historyDoc.data(),
+      id: historyDoc.id,
+    }
+
+    if (!isCloudBackupHistoryDocument(data)) {
+      throw new Error('Format riwayat backup cloud tidak dikenali.')
+    }
+
+    return data
+  })
+}
+
+export const getCloudBackupHistoryItem = async (
+  user: CloudBackupUser,
+  backupId: string,
+): Promise<CloudBackupHistoryDocument | null> => {
+  assertFirebaseReady()
+
+  const snapshot = await getDoc(getCloudBackupHistoryRef(user.uid, backupId))
+  if (!snapshot.exists()) return null
+
+  const data = {
+    ...snapshot.data(),
+    id: snapshot.id,
+  }
+
+  if (!isCloudBackupHistoryDocument(data)) {
+    throw new Error('Format riwayat backup cloud tidak dikenali.')
+  }
+
+  return data
+}
+
 export const saveCloudBackup = async (
   backupPayload: BackupPayload,
   user: CloudBackupUser,
   appVersion: string,
-): Promise<CloudBackupDocument> => {
-  if (!isFirebaseConfigured || !firebaseDb) {
-    throw new Error('Firebase Web config belum lengkap. Isi .env.local lalu build ulang aplikasi.')
-  }
+): Promise<CloudBackupSaveResult> => {
+  assertFirebaseReady()
 
   const backupRef = getCloudBackupRef(user.uid)
   const existingSnapshot = await getDoc(backupRef)
@@ -51,9 +119,15 @@ export const saveCloudBackup = async (
     existingBackup?.createdAt || now,
     now,
   )
+  const historyBackup = buildCloudBackupHistoryDocument(backupPayload, user, appVersion, now)
 
   await setDoc(backupRef, cloudBackup)
-  return cloudBackup
+  await setDoc(getCloudBackupHistoryRef(user.uid, historyBackup.id), historyBackup)
+
+  return {
+    historyBackup,
+    mainBackup: cloudBackup,
+  }
 }
 
 export const getFriendlyCloudError = (error: unknown): string => {

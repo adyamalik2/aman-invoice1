@@ -12,7 +12,11 @@ import { buildCloudPackageJson, getCloudPackageFilename } from '../src/utils/clo
 import {
   buildBackupPayloadFromCloudDocument,
   buildCloudBackupDocument,
+  buildCloudBackupHistoryDocument,
+  buildCloudBackupHistoryId,
+  buildCloudBackupSummary,
   getCloudRestoreSummary,
+  isCloudBackupHistoryDocument,
 } from '../src/utils/cloudBackup'
 import {
   getQuoteStatusAfterSourceInvoiceDelete,
@@ -619,6 +623,48 @@ describe('export and share helpers', () => {
     })
     expect(restoredBackup.version).toBe('aman-invoice-v1')
     expect(restoredBackup.data.documents[0].number).toBe('INV-2026-0001')
+  })
+
+  it('builds cloud backup summaries and deterministic history ids', () => {
+    const backup = createBackupPayload(createEmptyBusinessProfile(), [customer()], [], [invoice()], [payment(300000)])
+    const summary = buildCloudBackupSummary(backup.data)
+
+    expect(summary).toEqual({
+      customersCount: 1,
+      documentsCount: 1,
+      itemsCount: 0,
+      paymentsCount: 1,
+    })
+    expect(buildCloudBackupHistoryId('2026-06-03T09:08:07.000Z')).toBe('backup_20260603_090807')
+  })
+
+  it('creates cloud backup history restore points from local backup data', () => {
+    const backup = createBackupPayload(createEmptyBusinessProfile(), [customer()], [], [invoice()], [payment(300000)])
+    const historyBackup = buildCloudBackupHistoryDocument(
+      backup,
+      {
+        displayName: null,
+        email: 'owner@example.test',
+        photoURL: null,
+        uid: 'owner_001',
+      },
+      '1.3.0',
+      '2026-06-03T09:08:07.000Z',
+    )
+    const summary = getCloudRestoreSummary(historyBackup)
+    const restoredBackup = buildBackupPayloadFromCloudDocument(historyBackup)
+
+    expect(historyBackup.id).toBe('backup_20260603_090807')
+    expect(historyBackup.summary.documentsCount).toBe(1)
+    expect(isCloudBackupHistoryDocument(historyBackup)).toBe(true)
+    expect(summary.counts.payments).toBe(1)
+    expect(restoredBackup.data.customers[0].name).toBe('Budi Santoso')
+  })
+
+  it('keeps empty cloud backup history safe for UI fallback', () => {
+    const history: unknown[] = []
+
+    expect(history.filter(isCloudBackupHistoryDocument)).toEqual([])
   })
 })
 
