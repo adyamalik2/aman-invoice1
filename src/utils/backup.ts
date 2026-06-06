@@ -12,6 +12,9 @@ import type {
 } from '../types'
 
 type BackupData = BackupPayload['data']
+type BackupDataInput = Partial<Omit<BackupData, 'businessProfile'>> & {
+  businessProfile?: Partial<BusinessProfile>
+}
 
 const stableStringify = (value: unknown): string => {
   if (value === null || typeof value !== 'object') {
@@ -31,16 +34,27 @@ const stableStringify = (value: unknown): string => {
     .join(',')}}`
 }
 
-export const getBackupCounts = (data: BackupData): BackupDataCounts => ({
-  customers: data.customers.length,
-  documents: data.documents.length,
-  items: data.items.length,
-  payments: data.payments.length,
-  reminderLogs: data.reminderLogs.length,
+const countRows = (rows: unknown): number => (Array.isArray(rows) ? rows.length : 0)
+
+export const normalizeBackupData = (data: BackupDataInput): BackupData => ({
+  businessProfile: normalizeBusinessProfile(data.businessProfile || {}),
+  customers: Array.isArray(data.customers) ? data.customers : [],
+  documents: Array.isArray(data.documents) ? data.documents : [],
+  items: Array.isArray(data.items) ? data.items : [],
+  payments: Array.isArray(data.payments) ? data.payments : [],
+  reminderLogs: Array.isArray(data.reminderLogs) ? data.reminderLogs : [],
 })
 
-export const getBackupChecksum = (data: BackupData): string => {
-  const content = stableStringify(data)
+export const getBackupCounts = (data: BackupDataInput): BackupDataCounts => ({
+  customers: countRows(data.customers),
+  documents: countRows(data.documents),
+  items: countRows(data.items),
+  payments: countRows(data.payments),
+  reminderLogs: countRows(data.reminderLogs),
+})
+
+export const getBackupChecksum = (data: BackupDataInput): string => {
+  const content = stableStringify(normalizeBackupData(data))
   let hash = 0x811c9dc5
 
   for (let index = 0; index < content.length; index += 1) {
@@ -50,7 +64,7 @@ export const getBackupChecksum = (data: BackupData): string => {
   return hash.toString(16).padStart(8, '0')
 }
 
-export const createBackupIntegrity = (data: BackupData): BackupIntegrity => ({
+export const createBackupIntegrity = (data: BackupDataInput): BackupIntegrity => ({
   checksum: getBackupChecksum(data),
   counts: getBackupCounts(data),
 })
@@ -107,14 +121,7 @@ export const parseBackupPayload = (content: string): BackupPayload => {
 
   const data = payload.data
 
-  const normalizedData = {
-    businessProfile: normalizeBusinessProfile(data.businessProfile),
-    customers: data.customers,
-    items: data.items,
-    documents: data.documents,
-    payments: data.payments,
-    reminderLogs: Array.isArray(data.reminderLogs) ? data.reminderLogs : [],
-  }
+  const normalizedData = normalizeBackupData(data)
   const integrity = createBackupIntegrity(normalizedData)
 
   if (payload.integrity?.checksum && payload.integrity.checksum !== integrity.checksum) {

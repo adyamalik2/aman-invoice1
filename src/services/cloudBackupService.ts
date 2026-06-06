@@ -4,6 +4,7 @@ import type { BackupPayload } from '../types'
 import {
   buildCloudBackupDocument,
   buildCloudBackupHistoryDocument,
+  createCloudBackupHistoryIdSuffix,
   isCloudBackupDocument,
   isCloudBackupHistoryDocument,
   type CloudBackupDocument,
@@ -119,7 +120,13 @@ export const saveCloudBackup = async (
     existingBackup?.createdAt || now,
     now,
   )
-  const historyBackup = buildCloudBackupHistoryDocument(backupPayload, user, appVersion, now)
+  const historyBackup = buildCloudBackupHistoryDocument(
+    backupPayload,
+    user,
+    appVersion,
+    now,
+    createCloudBackupHistoryIdSuffix(),
+  )
 
   await setDoc(backupRef, cloudBackup)
   await setDoc(getCloudBackupHistoryRef(user.uid, historyBackup.id), historyBackup)

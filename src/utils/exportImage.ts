@@ -5,6 +5,8 @@ import { toJpeg } from 'html-to-image'
 
 const NATIVE_EXPORT_FOLDER = 'aman-invoice'
 
+export type FileDeliveryResult = 'downloaded' | 'saved' | 'shared'
+
 const sanitizeFilename = (filename: string): string =>
   filename.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-')
 
@@ -50,6 +52,16 @@ const writeNativeFileWithPermissionRetry = async (
 
     throw error
   }
+}
+
+const shareNativeFile = async (file: File, shareData: ShareData = {}): Promise<void> => {
+  const { uri } = await writeNativeFile(file, Directory.Cache)
+  await Share.share({
+    dialogTitle: `Bagikan ${file.name}`,
+    files: [uri],
+    text: shareData.text,
+    title: shareData.title || file.name,
+  })
 }
 
 export const nodeToJpgFile = async (node: HTMLElement, filename: string): Promise<File> => {
@@ -103,14 +115,25 @@ export const downloadFile = (file: File): void => {
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = file.name
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
   anchor.click()
-  URL.revokeObjectURL(url)
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export const saveOrDownloadFile = async (file: File): Promise<'downloaded' | 'saved'> => {
+export const saveOrDownloadFile = async (file: File): Promise<FileDeliveryResult> => {
   if (Capacitor.isNativePlatform()) {
-    await writeNativeFileWithPermissionRetry(file, Directory.Documents)
-    return 'saved'
+    try {
+      await writeNativeFileWithPermissionRetry(file, Directory.Documents)
+      return 'saved'
+    } catch {
+      await shareNativeFile(file, {
+        title: file.name,
+        text: 'Simpan atau bagikan file dari AMAN Invoice.',
+      })
+      return 'shared'
+    }
   }
 
   downloadFile(file)
@@ -120,16 +143,15 @@ export const saveOrDownloadFile = async (file: File): Promise<'downloaded' | 'sa
 export const shareOrDownloadFile = async (
   file: File,
   shareData: ShareData,
-): Promise<'shared' | 'downloaded'> => {
+): Promise<FileDeliveryResult> => {
   if (Capacitor.isNativePlatform()) {
-    const { uri } = await writeNativeFile(file, Directory.Cache)
-    await Share.share({
-      dialogTitle: `Bagikan ${file.name}`,
-      files: [uri],
-      text: shareData.text,
-      title: shareData.title || file.name,
-    })
-    return 'shared'
+    try {
+      await shareNativeFile(file, shareData)
+      return 'shared'
+    } catch {
+      await writeNativeFileWithPermissionRetry(file, Directory.Documents)
+      return 'saved'
+    }
   }
 
   const canShareFile = Boolean(navigator.canShare?.({ files: [file] }))

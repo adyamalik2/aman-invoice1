@@ -22,7 +22,7 @@ export interface CustomerStatementSummary {
 export const getCustomerStatementSummary = (
   documents: BusinessDocument[],
 ): CustomerStatementSummary => {
-  const invoices = documents.filter((document) => document.type === 'invoice')
+  const invoices = documents.filter((document) => document.type === 'invoice' && document.status !== 'cancelled')
   const quotes = documents.filter((document) => document.type === 'quote')
   const receipts = documents.filter((document) => document.type === 'receipt')
 
@@ -56,8 +56,9 @@ export const buildCustomerStatementMessage = (
   if (recentDocuments.length) {
     lines.push('', 'Dokumen terakhir:')
     recentDocuments.forEach((document) => {
+      const statusLabel = STATUS_LABEL[document.status]
       lines.push(
-        `- ${document.number} (${DOCUMENT_LABEL[document.type]}, ${formatDate(document.date)}): ${formatRupiah(
+        `- ${document.number} (${DOCUMENT_LABEL[document.type]}, ${statusLabel}, ${formatDate(document.date)}): ${formatRupiah(
           document.grandTotal,
         )}${document.type === 'invoice' ? `, sisa ${formatRupiah(document.remainingAmount)}` : ''}`,
       )

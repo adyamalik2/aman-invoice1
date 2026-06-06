@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core'
-import { DOCUMENT_LABEL, QUOTE_PROCUREMENT_LABEL } from '../constants/app'
+import { DOCUMENT_LABEL, QUOTE_PROCUREMENT_LABEL, STATUS_LABEL } from '../constants/app'
 import type { BusinessDocument, Customer } from '../types'
 import { formatDate } from './date'
 import { formatRupiah } from './money'
@@ -40,12 +40,18 @@ export const buildWhatsAppIntentUrl = (phone: string, message: string): string =
 }
 
 export const openWhatsAppMessage = (phone: string, message: string): void => {
-  const url =
-    Capacitor.getPlatform() === 'android'
-      ? buildWhatsAppIntentUrl(phone, message)
-      : buildWhatsAppUrl(phone, message)
+  const isAndroid = Capacitor.getPlatform() === 'android'
+  const url = isAndroid ? buildWhatsAppIntentUrl(phone, message) : buildWhatsAppUrl(phone, message)
 
-  window.open(url, '_blank', 'noopener,noreferrer')
+  if (isAndroid) {
+    window.location.href = url
+    return
+  }
+
+  const opened = window.open(url, '_blank', 'noopener,noreferrer')
+  if (!opened) {
+    window.location.href = url
+  }
 }
 
 export const buildDocumentMessage = (
@@ -71,6 +77,7 @@ export const buildDocumentMessage = (
   return [
     `Halo ${customerName}, berikut ${label.toLowerCase()} ${document.number}.`,
     dateLine,
+    `Status: ${STATUS_LABEL[document.status]}.`,
     ...quoteLines,
     `Total: ${formatRupiah(document.grandTotal)}.`,
     document.remainingAmount > 0 ? `Sisa pembayaran: ${formatRupiah(document.remainingAmount)}.` : '',

@@ -1,5 +1,5 @@
 import type { BackupPayload } from '../types'
-import { getBackupCounts } from './backup'
+import { getBackupCounts, normalizeBackupData } from './backup'
 
 type BackupData = BackupPayload['data']
 
@@ -47,23 +47,29 @@ const pushIssue = (
   issues.push({ detail, id, label, severity })
 }
 
+const isInvalidMoneyValue = (value: number): boolean => typeof value !== 'number' || !Number.isFinite(value) || value < 0
+
+const isInvalidPaymentAmount = (value: number): boolean =>
+  typeof value !== 'number' || !Number.isFinite(value) || value <= 0
+
 export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
   const issues: DataSafetyIssue[] = []
-  const customerIds = new Set(data.customers.map((customer) => customer.id))
-  const documentById = new Map(data.documents.map((document) => [document.id, document]))
+  const safeData = normalizeBackupData(data)
+  const customerIds = new Set(safeData.customers.map((customer) => customer.id))
+  const documentById = new Map(safeData.documents.map((document) => [document.id, document]))
   const invoiceSourceQuoteIds = new Set(
-    data.documents
+    safeData.documents
       .filter((document) => document.type === 'invoice' && document.sourceQuoteId)
       .map((document) => document.sourceQuoteId as string),
   )
-  const paymentIds = new Set(data.payments.map((payment) => payment.id))
+  const paymentIds = new Set(safeData.payments.map((payment) => payment.id))
 
   const duplicateGroups: Array<[string, string, Array<{ id: string }>]> = [
-    ['customers', 'Pelanggan', data.customers],
-    ['items', 'Item', data.items],
-    ['documents', 'Dokumen', data.documents],
-    ['payments', 'Pembayaran', data.payments],
-    ['reminderLogs', 'Log reminder', data.reminderLogs],
+    ['customers', 'Pelanggan', safeData.customers],
+    ['items', 'Item', safeData.items],
+    ['documents', 'Dokumen', safeData.documents],
+    ['payments', 'Pembayaran', safeData.payments],
+    ['reminderLogs', 'Log reminder', safeData.reminderLogs],
   ]
 
   duplicateGroups.forEach(([key, label, rows]) => {
@@ -79,7 +85,31 @@ export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
     }
   })
 
-  data.documents.forEach((document) => {
+  safeData.customers.forEach((customer, index) => {
+    if (!customer.id) {
+      pushIssue(
+        issues,
+        'error',
+        `customer-empty-id-${index}`,
+        'Pelanggan tanpa ID',
+        'Ada data pelanggan yang tidak memiliki ID dan berisiko gagal dipulihkan.',
+      )
+    }
+  })
+
+  safeData.items.forEach((item, index) => {
+    if (!item.id) {
+      pushIssue(
+        issues,
+        'error',
+        `item-empty-id-${index}`,
+        'Item tanpa ID',
+        'Ada data item yang tidak memiliki ID dan berisiko gagal dipulihkan.',
+      )
+    }
+  })
+
+  safeData.documents.forEach((document) => {
     if (!document.id) {
       pushIssue(issues, 'error', 'document-empty-id', 'Dokumen tanpa ID', 'Ada dokumen yang tidak memiliki ID.')
     }
@@ -104,13 +134,53 @@ export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
       )
     }
 
-    if (document.grandTotal < 0 || document.remainingAmount < 0 || document.paidAmount < 0) {
+    if (
+      isInvalidMoneyValue(document.grandTotal) ||
+      isInvalidMoneyValue(document.remainingAmount) ||
+      isInvalidMoneyValue(document.paidAmount)
+    ) {
       pushIssue(
         issues,
         'error',
         `document-negative-total-${document.id}`,
         `Nilai ${document.number || document.id} tidak valid`,
-        'Total, pembayaran, atau sisa tagihan bernilai negatif.',
+        'Total, pembayaran, atau sisa tagihan bernilai negatif atau tidak valid.',
+      )
+    }
+
+    if (document.type === 'invoice' && document.status === 'paid' && document.remainingAmount > 0) {
+      pushIssue(
+        issues,
+        'warning',
+        `invoice-paid-with-balance-${document.id}`,
+        `Invoice ${document.number || document.id} lunas tetapi masih ada sisa`,
+        'Status invoice tidak cocok dengan sisa tagihan. Catat pembayaran atau perbarui status invoice.',
+      )
+    }
+
+    if (
+      document.type === 'invoice' &&
+      document.status !== 'paid' &&
+      document.status !== 'cancelled' &&
+      document.remainingAmount === 0 &&
+      document.grandTotal > 0
+    ) {
+      pushIssue(
+        issues,
+        'warning',
+        `invoice-unpaid-without-balance-${document.id}`,
+        `Invoice ${document.number || document.id} belum lunas tetapi sisa nol`,
+        'Status invoice tidak cocok dengan pembayaran. Periksa status atau data pembayaran.',
+      )
+    }
+
+    if (document.type === 'receipt' && (document.remainingAmount !== 0 || document.paidAmount !== document.grandTotal)) {
+      pushIssue(
+        issues,
+        'warning',
+        `receipt-balance-invalid-${document.id}`,
+        `Kwitansi ${document.number || document.id} tidak penuh`,
+        'Kwitansi seharusnya memiliki sisa nol dan terbayar sama dengan total.',
       )
     }
 
@@ -173,8 +243,18 @@ export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
     }
   })
 
-  data.payments.forEach((payment) => {
+  safeData.payments.forEach((payment, index) => {
     const document = documentById.get(payment.documentId)
+
+    if (!payment.id) {
+      pushIssue(
+        issues,
+        'error',
+        `payment-empty-id-${index}`,
+        'Pembayaran tanpa ID',
+        'Ada data pembayaran yang tidak memiliki ID dan berisiko gagal dipulihkan.',
+      )
+    }
 
     if (!document) {
       pushIssue(
@@ -197,7 +277,7 @@ export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
       )
     }
 
-    if (payment.amount <= 0) {
+    if (isInvalidPaymentAmount(payment.amount)) {
       pushIssue(
         issues,
         'error',
@@ -208,7 +288,17 @@ export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
     }
   })
 
-  data.reminderLogs.forEach((log) => {
+  safeData.reminderLogs.forEach((log, index) => {
+    if (!log.id) {
+      pushIssue(
+        issues,
+        'error',
+        `reminder-empty-id-${index}`,
+        'Log reminder tanpa ID',
+        'Ada riwayat reminder yang tidak memiliki ID dan berisiko gagal dipulihkan.',
+      )
+    }
+
     if (!documentById.has(log.documentId)) {
       pushIssue(
         issues,
@@ -241,7 +331,7 @@ export const getDataSafetyReport = (data: BackupData): DataSafetyReport => {
         : 'Data terlihat sehat'
 
   return {
-    counts: getBackupCounts(data),
+    counts: getBackupCounts(safeData),
     generatedAt: new Date().toISOString(),
     hasBlockingIssues: errorCount > 0,
     issues,

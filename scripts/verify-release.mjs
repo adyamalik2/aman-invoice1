@@ -7,6 +7,11 @@ const read = (filePath) => readFileSync(path.join(root, filePath), 'utf8')
 const exists = (filePath) => existsSync(path.join(root, filePath))
 
 const packageJson = JSON.parse(read('package.json'))
+const androidBuildGradle = read('android/app/build.gradle')
+const androidVersionName = androidBuildGradle.match(/versionName\s+"([^"]+)"/)?.[1] || ''
+const androidVersionCode = Number(androidBuildGradle.match(/versionCode\s+(\d+)/)?.[1] || 0)
+const androidAssetIndexPath = 'android/app/src/main/assets/public/index.html'
+const hasAndroidAssetIndex = exists(androidAssetIndexPath)
 const requiredScripts = [
   'dev',
   'build',
@@ -41,8 +46,38 @@ const checks = [
     pass: read('capacitor.config.ts').includes("appName: 'AMAN Invoice'"),
   },
   {
+    label: 'Android versionName matches package version',
+    pass: androidVersionName === packageJson.version,
+  },
+  {
+    label: 'Android versionCode is set',
+    pass: androidVersionCode > 0,
+  },
+  {
+    label: 'Capacitor APK asset hook configured',
+    pass:
+      packageJson.scripts?.['capacitor:copy:after']?.includes('prepare-android-assets') &&
+      packageJson.scripts?.['capacitor:sync:after']?.includes('prepare-android-assets'),
+  },
+  {
     label: 'PWA plugin configured',
     pass: read('vite.config.ts').includes('VitePWA') && read('vite.config.ts').includes("name: 'AMAN Invoice'"),
+  },
+  {
+    label: 'Android APK assets do not register PWA service worker',
+    pass: !hasAndroidAssetIndex || !read(androidAssetIndexPath).includes('registerSW.js'),
+  },
+  {
+    label: 'Android manifest avoids legacy external storage',
+    pass:
+      !read('android/app/src/main/AndroidManifest.xml').includes('requestLegacyExternalStorage') &&
+      !read('android/app/src/main/AndroidManifest.xml').includes('WRITE_EXTERNAL_STORAGE'),
+  },
+  {
+    label: 'Android FileProvider is scoped to app/cache paths',
+    pass:
+      !read('android/app/src/main/res/xml/file_paths.xml').includes('<external-path') &&
+      read('android/app/src/main/res/xml/file_paths.xml').includes('<cache-path'),
   },
   {
     label: 'PWA favicon exists',

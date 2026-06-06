@@ -37,14 +37,17 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { App as CapacitorApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import { AppShell } from './components/AppShell'
 import type { MainScreen } from './components/navItems'
 import { DocumentPreview } from './components/DocumentPreview'
 import { EmptyState } from './components/EmptyState'
 import { StatusBadge } from './components/StatusBadge'
+import { CustomerAvatar } from './components/ui/CustomerAvatar'
+import { getStatusAccentColor } from './components/ui/statusStyles'
 import {
   getCloudBackup,
   getCloudBackupHistory,
@@ -60,6 +63,7 @@ import {
   logoutGoogle,
 } from './services/firebaseAuth'
 import {
+  ANDROID_PACKAGE_ID,
   DOCUMENT_LABEL,
   DOCUMENT_TEMPLATE_LABEL,
   APP_NAME,
@@ -72,6 +76,7 @@ import {
 } from './constants/app'
 import { createId } from './db'
 import { useAmanData } from './hooks/useAmanData'
+import { isFirebaseConfigured } from './lib/firebase'
 import type {
   BusinessDocument,
   BackupPayload,
@@ -123,6 +128,7 @@ import {
   saveOrDownloadFile,
   shareOrDownloadFile,
 } from './utils/exportImage'
+import type { FileDeliveryResult } from './utils/exportImage'
 import { getLaunchReadinessItems, getLaunchReadinessScore } from './utils/launchReadiness'
 import { formatPlainNumber, formatRupiah } from './utils/money'
 import {
@@ -150,6 +156,9 @@ type ViewState =
   | { kind: 'detail'; documentId: string }
 
 type Toast = { type: 'success' | 'error'; message: string } | null
+type BackRequestDetail = { handled: boolean }
+
+const INTERNAL_BACK_REQUEST_EVENT = 'aman-invoice:internal-back-request'
 
 const STATUS_OPTIONS: Record<DocumentType, DocumentStatus[]> = {
   quote: ['draft', 'sent', 'accepted', 'rejected'],
@@ -227,21 +236,35 @@ const readImageAsDataUrl = (file: File): Promise<string> =>
     reader.readAsDataURL(file)
   })
 
-const copyTextToClipboard = async (text: string): Promise<void> => {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text)
-    return
+const copyTextToClipboard = async (text: string): Promise<boolean> => {
+  const copyWithFallback = () => {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.left = '-9999px'
+    document.body.appendChild(textarea)
+    textarea.select()
+
+    try {
+      return document.execCommand('copy')
+    } catch {
+      return false
+    } finally {
+      textarea.remove()
+    }
   }
 
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.left = '-9999px'
-  document.body.appendChild(textarea)
-  textarea.select()
-  document.execCommand('copy')
-  textarea.remove()
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      return copyWithFallback()
+    }
+  }
+
+  return copyWithFallback()
 }
 
 const sendLocalNotification = async (
@@ -262,6 +285,20 @@ const sendLocalNotification = async (
     tag: `aman-invoice-${title}`,
   })
   return 'sent'
+}
+
+const dispatchInternalBackRequest = (): boolean => {
+  const event = new CustomEvent<BackRequestDetail>(INTERNAL_BACK_REQUEST_EVENT, {
+    detail: { handled: false },
+  })
+
+  window.dispatchEvent(event)
+  return event.detail.handled
+}
+
+const markBackRequestHandled = (event: Event) => {
+  const customEvent = event as CustomEvent<BackRequestDetail>
+  if (customEvent.detail) customEvent.detail.handled = true
 }
 
 function App() {
@@ -362,6 +399,78 @@ function App() {
     setView({ kind: 'form', docType })
   }
 
+  const handleAndroidBack = useCallback(() => {
+    if (showQuickCreate) {
+      setShowQuickCreate(false)
+      return true
+    }
+
+    if (paymentTarget) {
+      setPaymentTarget(null)
+      return true
+    }
+
+    if (pendingRestore) {
+      setPendingRestore(null)
+      return true
+    }
+
+    if (dispatchInternalBackRequest()) return true
+
+    if (view.kind === 'form') {
+      if (view.documentId) {
+        setView({ kind: 'detail', documentId: view.documentId })
+        return true
+      }
+
+      if (view.sourceQuoteId) {
+        setView({ kind: 'detail', documentId: view.sourceQuoteId })
+        return true
+      }
+
+      setView({ kind: 'main' })
+      return true
+    }
+
+    if (view.kind === 'detail') {
+      setView({ kind: 'main' })
+      return true
+    }
+
+    if (screen !== 'home') {
+      setScreen('home')
+      setView({ kind: 'main' })
+      return true
+    }
+
+    return false
+  }, [paymentTarget, pendingRestore, screen, showQuickCreate, view])
+
+  useEffect(() => {
+    if (Capacitor.getPlatform() !== 'android') return undefined
+
+    let active = true
+    let removeListener: (() => void) | undefined
+
+    void CapacitorApp.addListener('backButton', () => {
+      handleAndroidBack()
+    }).then((listener) => {
+      if (active) {
+        removeListener = () => {
+          void listener.remove()
+        }
+        return
+      }
+
+      void listener.remove()
+    })
+
+    return () => {
+      active = false
+      removeListener?.()
+    }
+  }, [handleAndroidBack])
+
   const handleDuplicate = async (document: BusinessDocument) => {
     const duplicate = await data.duplicateDocument(document)
     notify(`${DOCUMENT_LABEL[document.type]} berhasil diduplikasi.`)
@@ -440,8 +549,11 @@ function App() {
     }
   }, [cloudUser])
 
-  const getExportMessage = (label: string, result: 'downloaded' | 'saved') =>
-    result === 'saved' ? `${label} disimpan di Documents/aman-invoice.` : `${label} berhasil dibuat.`
+  const getExportMessage = (label: string, result: FileDeliveryResult) => {
+    if (result === 'saved') return `${label} disimpan di Documents/aman-invoice.`
+    if (result === 'shared') return `${label} siap dibagikan atau disimpan lewat pilihan Android.`
+    return `${label} berhasil dibuat.`
+  }
 
   const downloadBackupPayload = async (payload: BackupPayload, filenamePrefix: string) => {
     const file = new File([JSON.stringify(payload, null, 2)], `${filenamePrefix}-${todayISO()}.json`, {
@@ -766,6 +878,11 @@ function App() {
         onShareError={(message) => notify(message, 'error')}
         onShared={(message) => notify(message)}
         onStatusChange={async (status) => {
+          if (selectedDocument.type === 'invoice' && status === 'paid' && selectedDocument.remainingAmount > 0) {
+            notify('Invoice masih memiliki sisa tagihan. Catat pembayaran dulu sebelum menandai lunas.', 'error')
+            return
+          }
+
           await data.saveDocument({ ...selectedDocument, status })
           notify('Status dokumen diperbarui.')
         }}
@@ -913,9 +1030,10 @@ function App() {
 
       {toast ? (
         <div
-          className={`fixed bottom-20 left-4 right-4 z-50 mx-auto max-w-md rounded-lg px-4 py-3 text-sm font-semibold shadow-soft md:bottom-6 ${
+          className={`fixed left-4 right-4 z-50 mx-auto max-w-md rounded-lg px-4 py-3 text-sm font-semibold shadow-soft md:bottom-6 ${
             toast.type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-950 text-white'
           }`}
+          style={{ bottom: 'calc(5rem + var(--safe-bottom))' }}
         >
           {toast.message}
         </div>
@@ -981,16 +1099,22 @@ function HomeScreen({
   const monthlyQuotes = documents.filter(
     (document) => document.type === 'quote' && document.date.startsWith(currentMonth),
   )
-  const monthlyInvoices = documents.filter(
-    (document) => document.type === 'invoice' && document.date.startsWith(currentMonth),
+  const activeInvoices = documents.filter(
+    (document) => document.type === 'invoice' && document.status !== 'cancelled',
   )
-  const monthlyPayments = payments.filter((payment) => payment.date.startsWith(currentMonth))
+  const activeInvoiceIds = new Set(activeInvoices.map((document) => document.id))
+  const invoicePayments = payments.filter((payment) => activeInvoiceIds.has(payment.documentId))
+  const monthlyInvoices = activeInvoices.filter(
+    (document) => document.date.startsWith(currentMonth),
+  )
+  const monthlyPayments = invoicePayments.filter((payment) => payment.date.startsWith(currentMonth))
   const monthlyQuoteTotal = monthlyQuotes.reduce((total, document) => total + document.grandTotal, 0)
   const monthlyInvoiceTotal = monthlyInvoices.reduce((total, document) => total + document.grandTotal, 0)
   const monthlyPaymentTotal = monthlyPayments.reduce((total, payment) => total + payment.amount, 0)
-  const unpaidInvoices = documents.filter(
-    (document) => document.type === 'invoice' && document.remainingAmount > 0 && document.status !== 'cancelled',
+  const monthlyPaidInvoices = monthlyInvoices.filter(
+    (document) => document.remainingAmount === 0 && document.status !== 'cancelled',
   )
+  const unpaidInvoices = activeInvoices.filter((document) => document.remainingAmount > 0)
   const reminderLeadDays = businessProfile.reminderLeadDays || 7
   const dueSoon = getReminderInvoices(unpaidInvoices, today, reminderLeadDays)
   const outstandingQuotes = getOutstandingQuotes(documents)
@@ -1003,7 +1127,11 @@ function HomeScreen({
     const secondDate = second.updatedAt || second.createdAt || second.date
     return secondDate.localeCompare(firstDate)
   })
-  const paidInvoices = documents.filter((document) => document.type === 'invoice' && document.remainingAmount === 0)
+  const recentPayments = [...invoicePayments].sort((first, second) => {
+    const dateCompare = second.date.localeCompare(first.date)
+    if (dateCompare !== 0) return dateCompare
+    return (second.updatedAt || second.createdAt).localeCompare(first.updatedAt || first.createdAt)
+  })
   const unpaidCustomers = customers.filter((customer) =>
     unpaidInvoices.some((document) => document.customerId === customer.id),
   )
@@ -1051,11 +1179,13 @@ function HomeScreen({
     tone: 'amber' | 'red'
   }>
   const activityItems = [
-    ...recentDocuments.slice(0, 2).map((document) => ({
+    ...recentDocuments.slice(0, 4).map((document) => ({
       icon: document.type === 'invoice' ? CreditCard : document.type === 'receipt' ? Receipt : FileText,
       label: `${DOCUMENT_LABEL[document.type]} ${document.number} dibuat`,
       meta: customers.find((customer) => customer.id === document.customerId)?.name || document.manualPayerName || 'Pelanggan',
       onOpen: () => onOpenDocument(document.id),
+      sortKey: document.updatedAt || document.createdAt || document.date,
+      status: document.status,
       time: formatDate(document.date),
       tone:
         document.type === 'invoice'
@@ -1064,7 +1194,7 @@ function HomeScreen({
             ? 'bg-orange-50 text-orange-700'
             : 'bg-blue-50 text-blue-700',
     })),
-    ...payments.slice(0, 1).map((payment) => {
+    ...recentPayments.slice(0, 4).map((payment) => {
       const invoice = documents.find((document) => document.id === payment.documentId)
       return {
         icon: Wallet,
@@ -1073,12 +1203,20 @@ function HomeScreen({
         onOpen: () => {
           if (invoice) onOpenDocument(invoice.id)
         },
+        sortKey: payment.updatedAt || payment.createdAt || payment.date,
+        status: undefined,
         time: formatDate(payment.date),
         tone: 'bg-brand-50 text-brand-700',
       }
     }),
-  ].slice(0, 3)
+  ].sort((first, second) => second.sortKey.localeCompare(first.sortKey)).slice(0, 3)
   const profileComplete = Boolean(businessProfile.name && businessProfile.phone)
+  const collectionSummaryTitle = monthlyInvoices.length
+    ? `${formatPlainNumber(monthlyPaidInvoices.length)} dari ${formatPlainNumber(monthlyInvoices.length)} invoice bulan ini sudah lunas`
+    : 'Belum ada invoice bulan ini'
+  const collectionSummaryDescription = monthlyInvoices.length
+    ? `Total piutang aktif saat ini ${formatRupiah(outstandingTotal)}`
+    : 'Buat invoice pertama saat pekerjaan sudah siap ditagihkan.'
 
   const metrics = [
     {
@@ -1086,7 +1224,7 @@ function HomeScreen({
       value: formatRupiah(monthlyQuoteTotal),
       detail: `${formatPlainNumber(monthlyQuotes.length)} dokumen bulan ini`,
       icon: FileText,
-      tone: 'bg-blue-50 text-blue-700',
+      tone: 'bg-indigo-50 text-indigo-700',
     },
     {
       label: 'Tagihan Bulan Ini',
@@ -1098,9 +1236,9 @@ function HomeScreen({
     {
       label: 'Sudah Dibayar',
       value: formatRupiah(monthlyPaymentTotal),
-      detail: `${collectionRate}% dari tagihan bulan ini`,
+      detail: monthlyInvoiceTotal ? `${collectionRate}% dari tagihan bulan ini` : 'Belum ada tagihan bulan ini',
       icon: Wallet,
-      tone: 'bg-emerald-50 text-emerald-700',
+      tone: 'bg-brand-50 text-brand-700',
     },
     {
       label: 'Belum Dibayar',
@@ -1142,12 +1280,12 @@ function HomeScreen({
           return (
             <div key={metric.label} className="panel p-3 sm:p-4">
               <div className="flex items-start gap-3 sm:items-center sm:gap-4">
-                <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${metric.tone}`}>
-                  <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
+                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${metric.tone}`}>
+                  <Icon className="h-4 w-4 sm:h-7 sm:w-7" aria-hidden="true" />
                 </span>
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-slate-500 sm:text-sm">{metric.label}</p>
-                  <p className="mt-1 break-words text-xl font-bold tracking-normal text-slate-950 sm:text-2xl">
+                  <p className="mt-0.5 break-words text-lg font-bold tracking-normal text-slate-950 sm:mt-1 sm:text-2xl">
                     {metric.value}
                   </p>
                   <p className="mt-1 text-xs font-semibold text-slate-400">{metric.detail}</p>
@@ -1158,31 +1296,38 @@ function HomeScreen({
         })}
       </section>
 
-      <section className="panel p-5">
-        <div className="grid gap-5 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:items-center">
-          <div className="flex h-24 w-24 items-center justify-center rounded-full bg-brand-50 ring-8 ring-slate-100">
-            <span className="text-2xl font-bold text-slate-950">{collectionRate}%</span>
-          </div>
-          <div>
-            <h2 className="text-xl font-bold tracking-normal">
-              {formatPlainNumber(paidInvoices.length)} dari {formatPlainNumber(monthlyInvoices.length)} invoice sudah dibayar
-            </h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Sisa tagihan belum dibayar <span className="font-bold text-red-600">{formatRupiah(outstandingTotal)}</span>
-            </p>
-            <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100">
-              <div className="h-full rounded-full bg-brand-600" style={{ width: `${collectionRate}%` }} />
+      <section className="panel p-4 text-center sm:p-5">
+        <div className="mx-auto flex max-w-xl flex-col items-center">
+          <div
+            className="relative h-36 w-36 rounded-full sm:h-40 sm:w-40"
+            style={{
+              background: `conic-gradient(#1E8A4C ${collectionRate * 3.6}deg, #E5E7EB 0deg)`,
+            }}
+          >
+            <div className="absolute inset-3 flex flex-col items-center justify-center rounded-full bg-white">
+              <span className="text-[32px] font-bold leading-none text-brand-700 sm:text-4xl">{collectionRate}%</span>
+              <span className="mt-0.5 text-[11px] font-semibold text-slate-500">terbayar</span>
             </div>
           </div>
-          <button type="button" className="btn btn-primary" onClick={() => onNavigate('reports')}>
+          <h2 className="mt-3 text-base font-bold tracking-normal text-slate-950 sm:text-lg">{collectionSummaryTitle}</h2>
+          <p className="mt-1 text-xs text-slate-500 sm:text-sm">{collectionSummaryDescription}</p>
+          <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+            <div className="h-full rounded-full bg-brand-600 transition-all" style={{ width: `${collectionRate}%` }} />
+          </div>
+          <div className="mt-3 grid w-full grid-cols-3 gap-2">
+            <CollectionStatusMini label="Lunas" tone="brand" value={monthlyPaidInvoices.length} />
+            <CollectionStatusMini label="Belum" tone="amber" value={unpaidInvoices.length} />
+            <CollectionStatusMini label="Tempo" tone="red" value={dueSoon.length} />
+          </div>
+          <button type="button" className="btn btn-secondary mt-3 w-full sm:w-auto" onClick={() => onNavigate('reports')}>
             Lihat Detail
           </button>
         </div>
       </section>
 
-      <section className="panel p-5">
-        <h2 className="mb-4 text-lg font-bold tracking-normal">Aksi Cepat</h2>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section className="panel p-4 sm:p-5">
+        <h2 className="mb-3 text-base font-bold tracking-normal sm:mb-4 sm:text-lg">Aksi Cepat</h2>
+        <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
           <HomeActionTile icon={CreditCard} label="Buat Invoice" onClick={() => onCreate('invoice')} primary />
           <HomeActionTile icon={FileText} label="Buat Quote" onClick={() => onCreate('quote')} />
           <HomeActionTile icon={UserPlus} label="Tambah Pelanggan" onClick={() => onNavigate('customers')} />
@@ -1232,6 +1377,7 @@ function HomeScreen({
                 label={item.label}
                 meta={item.meta}
                 onOpen={item.onOpen}
+                status={item.status}
                 time={item.time}
                 tone={item.tone}
               />
@@ -1253,9 +1399,32 @@ function HomeScreen({
 
 function InfoTile({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg bg-slate-50 p-3">
-      <p className="text-xs font-semibold uppercase tracking-normal text-slate-500">{label}</p>
-      <p className="mt-1 text-lg font-bold">{value}</p>
+    <div className="rounded-lg bg-slate-50 p-2.5 sm:p-3">
+      <p className="text-[11px] font-semibold uppercase tracking-normal text-slate-500 sm:text-xs">{label}</p>
+      <p className="mt-0.5 text-base font-bold sm:mt-1 sm:text-lg">{value}</p>
+    </div>
+  )
+}
+
+function CollectionStatusMini({
+  label,
+  tone,
+  value,
+}: {
+  label: string
+  tone: 'amber' | 'brand' | 'red'
+  value: number
+}) {
+  const toneClass = {
+    amber: 'bg-amber-50 text-amber-700',
+    brand: 'bg-brand-50 text-brand-700',
+    red: 'bg-red-50 text-red-700',
+  }[tone]
+
+  return (
+    <div className={`rounded-lg px-2 py-2 ${toneClass}`}>
+      <p className="text-base font-bold leading-tight">{formatPlainNumber(value)}</p>
+      <p className="text-[11px] font-semibold leading-tight">{label}</p>
     </div>
   )
 }
@@ -1274,14 +1443,14 @@ function HomeActionTile({
   return (
     <button
       type="button"
-      className={`flex min-h-28 flex-col items-center justify-center gap-3 rounded-lg border p-4 text-center text-base font-bold transition ${
+      className={`flex min-h-16 flex-col items-center justify-center gap-1.5 rounded-lg border p-2.5 text-center text-xs font-bold leading-tight transition sm:min-h-24 sm:gap-3 sm:p-4 sm:text-base ${
         primary
           ? 'border-brand-600 bg-brand-600 text-white shadow-sm'
           : 'border-brand-100 bg-brand-50/50 text-brand-700 hover:bg-brand-50'
       }`}
       onClick={onClick}
     >
-      <Icon className="h-8 w-8" aria-hidden="true" />
+      <Icon className="h-5 w-5 sm:h-8 sm:w-8" aria-hidden="true" />
       {label}
     </button>
   )
@@ -1310,17 +1479,19 @@ function HomeListRow({
   return (
     <button
       type="button"
-      className="flex w-full items-center gap-4 p-4 text-left transition hover:bg-slate-50"
+      className="flex w-full items-center gap-2.5 p-3 text-left transition hover:bg-slate-50 sm:gap-4 sm:p-4"
       onClick={onOpen}
     >
-      <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-lg ${toneClass}`}>
-        <Icon className="h-6 w-6" aria-hidden="true" />
+      <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg sm:h-12 sm:w-12 ${toneClass}`}>
+        <Icon className="h-4 w-4 sm:h-6 sm:w-6" aria-hidden="true" />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block font-bold text-slate-950">{label}</span>
-        <span className="block truncate text-sm text-slate-500">{meta}</span>
+        <span className="block text-sm font-bold leading-tight text-slate-950 sm:text-base">{label}</span>
+        <span className="block break-words text-xs text-slate-500 sm:text-sm">{meta}</span>
       </span>
-      <span className={`hidden rounded-md px-3 py-1 text-sm font-bold sm:inline-flex ${toneClass}`}>{status}</span>
+      <span className="hidden sm:inline-flex">
+        <StatusBadge label={status} status={tone === 'red' ? 'jatuh_tempo' : 'belum_bayar'} />
+      </span>
       <span className="text-xl text-slate-400">&gt;</span>
     </button>
   )
@@ -1331,6 +1502,7 @@ function HomeActivityRow({
   label,
   meta,
   onOpen,
+  status,
   time,
   tone,
 }: {
@@ -1338,21 +1510,23 @@ function HomeActivityRow({
   label: string
   meta: string
   onOpen: () => void
+  status?: DocumentStatus
   time: string
   tone: string
 }) {
   return (
     <button
       type="button"
-      className="flex w-full items-center gap-4 p-4 text-left transition hover:bg-slate-50"
+      className="flex w-full items-center gap-2.5 p-3 text-left transition hover:bg-slate-50 sm:gap-4 sm:p-4"
+      style={status ? { borderLeft: `3px solid ${getStatusAccentColor(status)}` } : undefined}
       onClick={onOpen}
     >
-      <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-lg ${tone}`}>
-        <Icon className="h-6 w-6" aria-hidden="true" />
+      <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg sm:h-12 sm:w-12 ${tone}`}>
+        <Icon className="h-4 w-4 sm:h-6 sm:w-6" aria-hidden="true" />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block font-bold text-slate-950">{label}</span>
-        <span className="block truncate text-sm text-slate-500">{meta}</span>
+        <span className="block text-sm font-bold leading-tight text-slate-950 sm:text-base">{label}</span>
+        <span className="block break-words text-xs text-slate-500 sm:text-sm">{meta}</span>
       </span>
       <span className="hidden text-sm font-semibold text-slate-500 sm:inline">{time}</span>
       <span className="text-xl text-slate-400">&gt;</span>
@@ -1372,18 +1546,18 @@ function ReportFollowUpLine({
   value: number
 }) {
   const toneClass = {
-    amber: 'border-amber-100 bg-amber-50 text-amber-700',
-    brand: 'border-brand-100 bg-brand-50 text-brand-700',
-    red: 'border-red-100 bg-red-50 text-red-700',
+    amber: 'border-amber-400 bg-amber-50 text-amber-700',
+    brand: 'border-brand-600 bg-brand-50 text-brand-700',
+    red: 'border-red-500 bg-red-50 text-red-700',
   }[tone]
 
   return (
-    <div className={`flex items-center justify-between gap-3 rounded-lg border p-3 ${toneClass}`}>
-      <span className="flex items-center gap-2 font-bold">
-        <Icon className="h-5 w-5" aria-hidden="true" />
+    <div className={`flex items-center justify-between gap-3 rounded-lg border-l-[3px] p-3 ${toneClass}`}>
+      <span className="flex items-center gap-2 text-sm font-bold text-slate-700">
+        <Icon className="h-4 w-4" aria-hidden="true" />
         {label}
       </span>
-      <span className="text-xl font-bold tracking-normal">{formatPlainNumber(value)}</span>
+      <span className="text-lg font-bold tracking-normal">{formatPlainNumber(value)}</span>
     </div>
   )
 }
@@ -1420,19 +1594,19 @@ function DocumentsScreen({
     {
       icon: FileText,
       label: 'Semua',
-      tone: 'bg-brand-50 text-brand-700',
+      tone: 'bg-slate-100 text-slate-600',
       value: activeDocuments.length,
     },
     {
       icon: FileText,
       label: 'Penawaran',
-      tone: 'bg-blue-50 text-blue-700',
+      tone: 'bg-indigo-50 text-indigo-700',
       value: activeDocuments.filter((document) => document.type === 'quote').length,
     },
     {
       icon: CreditCard,
       label: 'Invoice',
-      tone: 'bg-violet-50 text-violet-700',
+      tone: 'bg-brand-50 text-brand-700',
       value: activeDocuments.filter((document) => document.type === 'invoice').length,
     },
     {
@@ -1591,13 +1765,15 @@ function DocumentsScreen({
           })}
         </div>
 
-        <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
+        <div className="scroll-hide mt-4 flex gap-2 overflow-x-auto pb-1">
           {filterItems.map((item) => (
             <button
               key={item.id}
               type="button"
-              className={`shrink-0 rounded-full px-3 py-1.5 text-sm font-semibold ${
-                filter === item.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'
+              className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold sm:text-sm ${
+                filter === item.id
+                  ? 'border-brand-600 bg-brand-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-600'
               }`}
               onClick={() => {
                 setFilter(item.id)
@@ -1687,21 +1863,22 @@ function DocumentRow({
         ? 'bg-violet-50 text-violet-700'
         : 'bg-orange-50 text-orange-700'
   const RowIcon = document.type === 'invoice' ? CreditCard : document.type === 'receipt' ? Receipt : FileText
+  const borderColor = getStatusAccentColor(document.status)
 
   return (
-    <article className="panel overflow-hidden p-0">
-      <div className="grid gap-3 p-4 md:grid-cols-[auto_auto_minmax(0,1fr)_minmax(160px,auto)_auto] md:items-center">
+    <article className="panel overflow-hidden p-0" style={{ borderLeft: `3px solid ${borderColor}` }}>
+      <div className="grid gap-2.5 p-3 md:grid-cols-[auto_auto_minmax(0,1fr)_minmax(160px,auto)_auto] md:items-center md:gap-3 md:p-4">
         <span className="hidden h-5 w-5 rounded border border-slate-300 bg-white md:block" aria-hidden="true" />
         <button
           type="button"
-          className={`flex h-14 w-14 items-center justify-center rounded-lg ${iconTone}`}
+          className={`flex h-10 w-10 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${iconTone}`}
           onClick={onOpen}
         >
-          <RowIcon className="h-7 w-7" aria-hidden="true" />
+          <RowIcon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
         </button>
         <button type="button" className="min-w-0 text-left" onClick={onOpen}>
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-lg font-bold tracking-normal text-slate-950">{document.number}</h3>
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <h3 className="text-base font-bold leading-tight tracking-normal text-slate-950 sm:text-lg">{document.number}</h3>
             <StatusBadge status={document.status} />
             {document.archivedAt ? (
               <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 ring-1 ring-slate-200">
@@ -1709,7 +1886,7 @@ function DocumentRow({
               </span>
             ) : null}
           </div>
-          <p className="mt-1 truncate text-sm text-slate-500">
+          <p className="mt-0.5 break-words text-xs text-slate-500 sm:mt-1 sm:text-sm">
             {customer?.name || document.manualPayerName || 'Pelanggan'} - {formatDate(document.date)}
           </p>
           {document.type === 'invoice' ? (
@@ -1720,8 +1897,8 @@ function DocumentRow({
           ) : null}
         </button>
         <button type="button" className="text-left md:text-right" onClick={onOpen}>
-          <span className="block text-sm font-semibold text-slate-500">{DOCUMENT_LABEL[document.type]}</span>
-          <span className="mt-1 block text-2xl font-bold tracking-normal text-brand-700">
+          <span className="block text-xs font-semibold text-slate-500 sm:text-sm">{DOCUMENT_LABEL[document.type]}</span>
+          <span className="mt-0.5 block text-xl font-bold tracking-normal text-brand-700 sm:mt-1 sm:text-2xl">
             {formatRupiah(document.grandTotal)}
           </span>
         </button>
@@ -1729,7 +1906,7 @@ function DocumentRow({
           &gt;
         </button>
       </div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 px-3 py-2 sm:gap-2 sm:px-4 sm:py-3">
         <button type="button" className="btn btn-secondary" onClick={onEdit}>
           <Edit3 className="h-4 w-4" aria-hidden="true" />
           Edit
@@ -1839,17 +2016,31 @@ function CustomersScreen({
   }
 
   const selectedCustomer = customers.find((customer) => customer.id === selectedCustomerId)
+  const selectedCustomerDocuments = selectedCustomer
+    ? documents.filter((document) => document.customerId === selectedCustomer.id)
+    : []
+  const selectedCustomerSubtitle =
+    selectedCustomer && [selectedCustomer.companyName, selectedCustomer.phone, selectedCustomer.email].filter(Boolean).join(' - ')
+  const editingCustomer = editingCustomerId
+    ? customers.find((customer) => customer.id === editingCustomerId)
+    : undefined
+  const editingCustomerDocuments = editingCustomer
+    ? documents.filter((document) => document.customerId === editingCustomer.id)
+    : []
+  const getCustomerFinancialDocuments = (customerId: string) =>
+    documents.filter((document) => document.customerId === customerId && document.status !== 'cancelled')
   const customersWithDocuments = customers.filter((customer) =>
     documents.some((document) => document.customerId === customer.id),
   )
   const topCustomerCount = customers.filter((customer) => {
-    const customerDocuments = documents.filter((document) => document.customerId === customer.id)
+    const customerDocuments = getCustomerFinancialDocuments(customer.id)
     return customerDocuments.reduce((total, document) => total + document.grandTotal, 0) > 0
   }).length
   const filteredCustomers = customers.filter((customer) => {
     const customerDocuments = documents.filter((document) => document.customerId === customer.id)
+    const customerFinancialDocuments = getCustomerFinancialDocuments(customer.id)
     const hasTransactions = customerDocuments.length > 0
-    const hasValue = customerDocuments.reduce((total, document) => total + document.grandTotal, 0) > 0
+    const hasValue = customerFinancialDocuments.reduce((total, document) => total + document.grandTotal, 0) > 0
     const matchesQuery = [customer.name, customer.companyName, customer.phone, customer.email]
       .join(' ')
       .toLowerCase()
@@ -1898,6 +2089,36 @@ function CustomersScreen({
       detail: 'Punya nilai transaksi',
     },
   ]
+
+  useEffect(() => {
+    if (!showCustomerForm && !showItemForm && !selectedCustomerId) return undefined
+
+    const handleBackRequest = (event: Event) => {
+      markBackRequestHandled(event)
+
+      if (showCustomerForm) {
+        setEditingCustomerId(undefined)
+        setCustomerForm(emptyCustomerForm)
+        setShowCustomerForm(false)
+        return
+      }
+
+      if (showItemForm) {
+        setEditingItemId(undefined)
+        setItemForm(emptyItemForm)
+        setShowItemForm(false)
+        return
+      }
+
+      setSelectedCustomerId(undefined)
+    }
+
+    window.addEventListener(INTERNAL_BACK_REQUEST_EVENT, handleBackRequest)
+
+    return () => {
+      window.removeEventListener(INTERNAL_BACK_REQUEST_EVENT, handleBackRequest)
+    }
+  }, [selectedCustomerId, showCustomerForm, showItemForm])
 
   const editCustomer = (customer: Customer) => {
     setCustomerSection('customers')
@@ -2007,12 +2228,12 @@ function CustomersScreen({
               return (
                 <div key={item.label} className="panel p-3 sm:p-4">
                   <div className="flex items-start gap-3 sm:items-center sm:gap-4">
-                    <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${item.tone}`}>
-                      <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
+                    <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${item.tone}`}>
+                      <Icon className="h-4 w-4 sm:h-7 sm:w-7" aria-hidden="true" />
                     </span>
                     <div className="min-w-0">
                       <p className="text-xs font-bold text-slate-600 sm:text-sm">{item.label}</p>
-                      <p className="mt-1 text-xl font-bold tracking-normal text-slate-950 sm:mt-2 sm:text-2xl">
+                      <p className="mt-0.5 text-lg font-bold tracking-normal text-slate-950 sm:mt-2 sm:text-2xl">
                         {formatPlainNumber(item.value)}
                       </p>
                       <p className="mt-1 text-xs font-semibold text-slate-400">{item.detail}</p>
@@ -2024,13 +2245,15 @@ function CustomersScreen({
           </section>
 
           <section className="panel flex flex-col gap-3 p-3 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex gap-2 overflow-x-auto pb-1 lg:pb-0">
+            <div className="scroll-hide flex gap-2 overflow-x-auto pb-1 lg:pb-0">
               {customerFilterItems.map((item) => (
                 <button
                   key={item.id}
                   type="button"
-                  className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold ${
-                    customerFilter === item.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'
+                  className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-bold sm:px-4 sm:py-2 sm:text-sm ${
+                    customerFilter === item.id
+                      ? 'border-brand-600 bg-brand-600 text-white'
+                      : 'border-slate-200 bg-white text-slate-600'
                   }`}
                   onClick={() => setCustomerFilter(item.id)}
                 >
@@ -2049,85 +2272,6 @@ function CustomersScreen({
             </button>
           </section>
 
-          {showCustomerForm ? (
-            <form className="panel space-y-4 p-5" onSubmit={(event) => void submitCustomer(event)}>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-lg font-bold tracking-normal">
-                    {editingCustomerId ? 'Edit Pelanggan' : 'Tambah Pelanggan'}
-                  </h2>
-                  <p className="text-sm text-slate-500">Data ini dipakai otomatis saat membuat dokumen.</p>
-                </div>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="Tutup form"
-                  onClick={() => {
-                    setEditingCustomerId(undefined)
-                    setCustomerForm(emptyCustomerForm)
-                    setShowCustomerForm(false)
-                  }}
-                >
-                  <X className="h-4 w-4" aria-hidden="true" />
-                </button>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <TextField
-                  label="Nama pelanggan"
-                  required
-                  value={customerForm.name}
-                  onChange={(value) => setCustomerForm({ ...customerForm, name: value })}
-                />
-                <TextField
-                  label="Nama usaha"
-                  value={customerForm.companyName}
-                  onChange={(value) => setCustomerForm({ ...customerForm, companyName: value })}
-                />
-                <TextField
-                  label="Nomor WhatsApp"
-                  value={customerForm.phone}
-                  onChange={(value) => setCustomerForm({ ...customerForm, phone: value })}
-                />
-                <TextField
-                  label="Email"
-                  type="email"
-                  value={customerForm.email}
-                  onChange={(value) => setCustomerForm({ ...customerForm, email: value })}
-                />
-                <label className="sm:col-span-2">
-                  <span className="label">Alamat</span>
-                  <textarea
-                    className="field min-h-20"
-                    value={customerForm.address}
-                    onChange={(event) => setCustomerForm({ ...customerForm, address: event.target.value })}
-                  />
-                </label>
-                <label className="sm:col-span-2">
-                  <span className="label">Catatan</span>
-                  <textarea
-                    className="field min-h-20"
-                    value={customerForm.notes}
-                    onChange={(event) => setCustomerForm({ ...customerForm, notes: event.target.value })}
-                  />
-                </label>
-              </div>
-              <button type="submit" className="btn btn-primary">
-                <Save className="h-4 w-4" aria-hidden="true" />
-                Simpan Pelanggan
-              </button>
-            </form>
-          ) : null}
-
-          {selectedCustomer ? (
-            <CustomerDetailPanel
-              customer={selectedCustomer}
-              documents={documents.filter((document) => document.customerId === selectedCustomer.id)}
-              onClose={() => setSelectedCustomerId(undefined)}
-              onEdit={() => editCustomer(selectedCustomer)}
-              onOpenDocument={onOpenDocument}
-            />
-          ) : null}
-
           <section className="panel p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <h2 className="text-lg font-bold tracking-normal">Daftar Pelanggan</h2>
@@ -2140,37 +2284,27 @@ function CustomersScreen({
                 {filteredCustomers.map((customer) => {
                   const customerDocuments = documents.filter((document) => document.customerId === customer.id)
                   const invoiceBalance = customerDocuments
-                    .filter((document) => document.type === 'invoice')
+                    .filter((document) => document.type === 'invoice' && document.status !== 'cancelled')
                     .reduce((total, document) => total + document.remainingAmount, 0)
                   const isActive = customerDocuments.length > 0
 
                   return (
                     <article key={customer.id} className="border-b border-slate-100 last:border-b-0">
-                      <div className="grid gap-4 p-4 md:grid-cols-[auto_minmax(0,1fr)_minmax(220px,auto)_auto] md:items-center">
-                        <button
-                          type="button"
-                          className="flex h-14 w-14 items-center justify-center rounded-lg bg-brand-50 text-brand-700"
-                          onClick={() => setSelectedCustomerId(customer.id)}
-                        >
-                          <Building2 className="h-7 w-7" aria-hidden="true" />
+                      <div className="grid gap-2.5 p-3 md:grid-cols-[auto_minmax(0,1fr)_minmax(220px,auto)_auto] md:items-center md:gap-4 md:p-4">
+                        <button type="button" onClick={() => setSelectedCustomerId(customer.id)}>
+                          <CustomerAvatar name={customer.name} size={44} />
                         </button>
                         <button type="button" className="min-w-0 text-left" onClick={() => setSelectedCustomerId(customer.id)}>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="font-bold text-slate-950">{customer.name}</h3>
-                            <span
-                              className={`rounded-full px-2.5 py-1 text-xs font-bold ${
-                                isActive ? 'bg-brand-50 text-brand-700' : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {isActive ? 'Aktif' : 'Belum Ada Transaksi'}
-                            </span>
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                            <h3 className="text-sm font-bold leading-tight text-slate-950 sm:text-base">{customer.name}</h3>
+                            <StatusBadge status={isActive ? 'aktif' : 'belum_ada_transaksi'} />
                           </div>
-                          <p className="mt-1 text-sm text-slate-500">{customer.companyName || 'Pelanggan'}</p>
-                          <p className="mt-1 text-xs font-semibold text-slate-400">
+                          <p className="mt-0.5 text-xs text-slate-500 sm:mt-1 sm:text-sm">{customer.companyName || 'Pelanggan'}</p>
+                          <p className="mt-0.5 text-xs font-semibold text-slate-400 sm:mt-1">
                             {customerDocuments.length} dokumen - Piutang {formatRupiah(invoiceBalance)}
                           </p>
                         </button>
-                        <div className="space-y-2 text-sm text-slate-600">
+                        <div className="space-y-1 text-xs text-slate-600 sm:space-y-2 sm:text-sm">
                           <p className="flex items-center gap-2">
                             <MessageCircle className="h-4 w-4 text-brand-700" aria-hidden="true" />
                             {customer.phone || 'WhatsApp belum diisi'}
@@ -2211,6 +2345,93 @@ function CustomersScreen({
               />
             )}
           </section>
+
+          {selectedCustomer ? (
+            <SettingsBottomSheet
+              open={Boolean(selectedCustomer) && !showCustomerForm}
+              title="Detail Pelanggan"
+              subtitle={selectedCustomerSubtitle || 'Ringkasan pelanggan dan riwayat dokumen.'}
+              onClose={() => setSelectedCustomerId(undefined)}
+            >
+              <CustomerDetailPanel
+                customer={selectedCustomer}
+                documents={selectedCustomerDocuments}
+                onClose={() => setSelectedCustomerId(undefined)}
+                onEdit={() => editCustomer(selectedCustomer)}
+                onOpenDocument={(documentId) => {
+                  setSelectedCustomerId(undefined)
+                  onOpenDocument(documentId)
+                }}
+                showClose={false}
+                surface="sheet"
+              />
+            </SettingsBottomSheet>
+          ) : null}
+
+          <SettingsBottomSheet
+            open={showCustomerForm}
+            title={editingCustomerId ? 'Edit Pelanggan' : 'Tambah Pelanggan'}
+            subtitle="Data ini dipakai otomatis saat membuat quote, invoice, dan reminder."
+            onClose={() => {
+              setEditingCustomerId(undefined)
+              setCustomerForm(emptyCustomerForm)
+              setShowCustomerForm(false)
+            }}
+          >
+            {editingCustomer ? (
+              <CustomerEditorSummary customer={editingCustomer} documents={editingCustomerDocuments} />
+            ) : (
+              <div className="mb-4 rounded-lg border border-brand-100 bg-brand-50 p-3 text-sm text-brand-800">
+                Isi data dasar pelanggan. Detail transaksi akan muncul setelah pelanggan memiliki dokumen.
+              </div>
+            )}
+            <form className="space-y-4" onSubmit={(event) => void submitCustomer(event)}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <TextField
+                  label="Nama pelanggan"
+                  required
+                  value={customerForm.name}
+                  onChange={(value) => setCustomerForm({ ...customerForm, name: value })}
+                />
+                <TextField
+                  label="Nama usaha"
+                  value={customerForm.companyName}
+                  onChange={(value) => setCustomerForm({ ...customerForm, companyName: value })}
+                />
+                <TextField
+                  label="Nomor WhatsApp"
+                  value={customerForm.phone}
+                  onChange={(value) => setCustomerForm({ ...customerForm, phone: value })}
+                />
+                <TextField
+                  label="Email"
+                  type="email"
+                  value={customerForm.email}
+                  onChange={(value) => setCustomerForm({ ...customerForm, email: value })}
+                />
+                <label className="sm:col-span-2">
+                  <span className="label">Alamat</span>
+                  <textarea
+                    className="field min-h-20"
+                    value={customerForm.address}
+                    onChange={(event) => setCustomerForm({ ...customerForm, address: event.target.value })}
+                  />
+                </label>
+                <label className="sm:col-span-2">
+                  <span className="label">Catatan</span>
+                  <textarea
+                    className="field min-h-20"
+                    value={customerForm.notes}
+                    onChange={(event) => setCustomerForm({ ...customerForm, notes: event.target.value })}
+                  />
+                </label>
+              </div>
+              <button type="submit" className="btn btn-primary w-full sm:w-auto">
+                <Save className="h-4 w-4" aria-hidden="true" />
+                Simpan Pelanggan
+              </button>
+            </form>
+          </SettingsBottomSheet>
         </section>
       ) : (
         <section className="space-y-5">
@@ -2340,20 +2561,92 @@ function CustomersScreen({
   )
 }
 
+function CustomerEditorSummary({
+  customer,
+  documents,
+}: {
+  customer: Customer
+  documents: BusinessDocument[]
+}) {
+  const financialDocuments = documents.filter((document) => document.status !== 'cancelled')
+  const invoices = financialDocuments.filter((document) => document.type === 'invoice')
+  const totalValue = financialDocuments.reduce((total, document) => total + document.grandTotal, 0)
+  const outstanding = invoices.reduce((total, document) => total + document.remainingAmount, 0)
+  const isActive = documents.length > 0
+  const contactLine = [customer.phone || 'WA belum diisi', customer.email || 'Email belum diisi']
+    .filter(Boolean)
+    .join(' - ')
+
+  return (
+    <section className="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+      <div className="flex items-start gap-3">
+        <CustomerAvatar name={customer.name} size={44} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="truncate text-base font-bold text-slate-950">{customer.name}</h3>
+            <StatusBadge status={isActive ? 'aktif' : 'belum_ada_transaksi'} />
+          </div>
+          <p className="mt-0.5 text-xs font-semibold text-slate-500 sm:text-sm">
+            {customer.companyName || 'Pelanggan personal'}
+          </p>
+          <p className="mt-1 break-words text-xs text-slate-500 sm:text-sm">{contactLine}</p>
+        </div>
+      </div>
+
+      <div className="mt-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
+        <MiniMetric label="Dokumen" value={formatPlainNumber(documents.length)} />
+        <MiniMetric label="Invoice" value={formatPlainNumber(invoices.length)} />
+        <MiniMetric label="Nilai" value={formatRupiah(totalValue)} />
+        <MiniMetric label="Piutang" value={formatRupiah(outstanding)} />
+      </div>
+
+      {customer.address || customer.notes ? (
+        <div className="mt-3 grid gap-2 text-xs text-slate-600 sm:grid-cols-2 sm:text-sm">
+          {customer.address ? (
+            <div className="rounded-lg bg-white p-3">
+              <p className="font-bold text-slate-900">Alamat</p>
+              <p className="mt-1 line-clamp-3 break-words">{customer.address}</p>
+            </div>
+          ) : null}
+          {customer.notes ? (
+            <div className="rounded-lg bg-white p-3">
+              <p className="font-bold text-slate-900">Catatan</p>
+              <p className="mt-1 line-clamp-3 break-words">{customer.notes}</p>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+function MiniMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0 rounded-lg bg-white p-2.5">
+      <p className="text-[11px] font-bold uppercase tracking-wide text-slate-400">{label}</p>
+      <p className="mt-1 truncate text-xs font-bold text-slate-900 sm:text-sm">{value}</p>
+    </div>
+  )
+}
+
 function CustomerDetailPanel({
   customer,
   documents,
   onClose,
   onEdit,
   onOpenDocument,
+  showClose = true,
+  surface = 'panel',
 }: {
   customer: Customer
   documents: BusinessDocument[]
   onClose: () => void
   onEdit: () => void
   onOpenDocument: (documentId: string) => void
+  showClose?: boolean
+  surface?: 'panel' | 'sheet'
 }) {
-  const invoices = documents.filter((document) => document.type === 'invoice')
+  const invoices = documents.filter((document) => document.type === 'invoice' && document.status !== 'cancelled')
   const quotes = documents.filter((document) => document.type === 'quote')
   const receipts = documents.filter((document) => document.type === 'receipt')
   const totalInvoiced = invoices.reduce((total, document) => total + document.grandTotal, 0)
@@ -2395,12 +2688,16 @@ function CustomerDetailPanel({
     }
   }
 
+  const isSheet = surface === 'sheet'
+
   return (
-    <section className="panel p-5">
+    <section className={isSheet ? 'space-y-4' : 'panel p-5'}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <p className="text-sm font-semibold text-brand-700">Detail Pelanggan</p>
-          <h2 className="mt-1 text-xl font-bold tracking-normal">{customer.name}</h2>
+          {!isSheet ? <p className="text-sm font-semibold text-brand-700">Detail Pelanggan</p> : null}
+          <h2 className={isSheet ? 'text-xl font-bold tracking-normal' : 'mt-1 text-xl font-bold tracking-normal'}>
+            {customer.name}
+          </h2>
           <p className="mt-1 text-sm text-slate-500">
             {[customer.companyName, customer.phone, customer.email].filter(Boolean).join(' - ') ||
               'Kontak belum lengkap'}
@@ -2421,20 +2718,22 @@ function CustomerDetailPanel({
             <Edit3 className="h-4 w-4" aria-hidden="true" />
             Edit
           </button>
-          <button type="button" className="icon-btn" title="Tutup detail" onClick={onClose}>
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          {showClose ? (
+            <button type="button" className="icon-btn" title="Tutup detail" onClick={onClose}>
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
       </div>
 
-      <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className={`${isSheet ? '' : 'mt-5'} grid gap-3 sm:grid-cols-2 xl:grid-cols-4`}>
         <InfoTile label="Dokumen" value={formatPlainNumber(documents.length)} />
         <InfoTile label="Invoice" value={formatPlainNumber(invoices.length)} />
         <InfoTile label="Terbayar" value={formatRupiah(totalPaid)} />
         <InfoTile label="Piutang" value={formatRupiah(outstanding)} />
       </div>
 
-      <div className="mt-5 rounded-lg border border-slate-200 p-4">
+      <div className={`${isSheet ? '' : 'mt-5'} rounded-lg border border-slate-200 p-4`}>
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <h3 className="font-bold">Statement Pelanggan</h3>
@@ -2447,8 +2746,9 @@ function CustomerDetailPanel({
               type="button"
               className="btn btn-secondary"
               onClick={() => {
-                void copyTextToClipboard(statementMessage)
-                setStatementCopied(true)
+                void copyTextToClipboard(statementMessage).then((copied) => {
+                  setStatementCopied(copied)
+                })
               }}
             >
               <Clipboard className="h-4 w-4" aria-hidden="true" />
@@ -2477,7 +2777,7 @@ function CustomerDetailPanel({
       </div>
 
       {customer.address || customer.notes ? (
-        <div className="mt-5 grid gap-3 sm:grid-cols-2">
+        <div className={`${isSheet ? '' : 'mt-5'} grid gap-3 sm:grid-cols-2`}>
           {customer.address ? (
             <div className="rounded-lg bg-slate-50 p-4 text-sm text-slate-600">
               <p className="mb-1 font-bold text-slate-900">Alamat</p>
@@ -2493,7 +2793,7 @@ function CustomerDetailPanel({
         </div>
       ) : null}
 
-      <div className="mt-5 rounded-lg border border-slate-200">
+      <div className={`${isSheet ? '' : 'mt-5'} rounded-lg border border-slate-200`}>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-4">
           <div>
             <h3 className="font-bold">Riwayat Dokumen</h3>
@@ -2513,8 +2813,8 @@ function CustomerDetailPanel({
                 onClick={() => onOpenDocument(document.id)}
               >
                 <span className="min-w-0">
-                  <span className="block truncate font-bold">{document.number}</span>
-                  <span className="text-sm text-slate-500">
+                  <span className="block break-words font-bold">{document.number}</span>
+                  <span className="block break-words text-sm text-slate-500">
                     {DOCUMENT_LABEL[document.type]} - {formatDate(document.date)}
                   </span>
                 </span>
@@ -2563,15 +2863,20 @@ function ReportsScreen({
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null)
   const [copiedQuoteId, setCopiedQuoteId] = useState<string | null>(null)
   const [reminderNotice, setReminderNotice] = useState('')
+  const canUseWebNotifications = Capacitor.getPlatform() !== 'android' && 'Notification' in window
   const invoices = documents.filter((document) => document.type === 'invoice')
+  const activeInvoices = invoices.filter((document) => document.status !== 'cancelled')
+  const activeInvoiceIds = new Set(activeInvoices.map((document) => document.id))
+  const reportPayments = payments.filter((payment) => activeInvoiceIds.has(payment.documentId))
   const quotes = documents.filter((document) => document.type === 'quote')
-  const unpaidInvoices = invoices.filter((document) => document.remainingAmount > 0 && document.status !== 'cancelled')
+  const paidInvoices = activeInvoices.filter((document) => document.remainingAmount === 0)
+  const unpaidInvoices = activeInvoices.filter((document) => document.remainingAmount > 0)
   const overdueInvoices = unpaidInvoices.filter((document) => document.dueDate && document.dueDate < today)
   const reminderLeadDays = businessProfile.reminderLeadDays || 7
   const reminderInvoices = getReminderInvoices(documents, today, reminderLeadDays)
   const outstandingQuotes = getOutstandingQuotes(documents)
-  const totalInvoiced = invoices.reduce((sum, document) => sum + document.grandTotal, 0)
-  const totalPaid = payments.reduce((sum, payment) => sum + payment.amount, 0)
+  const totalInvoiced = activeInvoices.reduce((sum, document) => sum + document.grandTotal, 0)
+  const totalPaid = reportPayments.reduce((sum, payment) => sum + payment.amount, 0)
   const totalOutstanding = unpaidInvoices.reduce((sum, document) => sum + document.remainingAmount, 0)
   const collectionRate = totalInvoiced ? Math.min(100, Math.round((totalPaid / totalInvoiced) * 100)) : 0
   const latestReminderByDocument = new Map<string, ReminderLog>()
@@ -2581,7 +2886,7 @@ function ReportsScreen({
       latestReminderByDocument.set(log.documentId, log)
     }
   })
-  const recentPayments = [...payments].sort((first, second) => {
+  const recentPayments = [...reportPayments].sort((first, second) => {
     const dateCompare = second.date.localeCompare(first.date)
     if (dateCompare !== 0) return dateCompare
     return (second.updatedAt || second.createdAt).localeCompare(first.updatedAt || first.createdAt)
@@ -2589,10 +2894,10 @@ function ReportsScreen({
   const customerTotals = [...customers.values()]
     .map((customer) => ({
       customer,
-      total: invoices
+      total: activeInvoices
         .filter((document) => document.customerId === customer.id)
         .reduce((sum, document) => sum + document.grandTotal, 0),
-      balance: invoices
+      balance: activeInvoices
         .filter((document) => document.customerId === customer.id)
         .reduce((sum, document) => sum + document.remainingAmount, 0),
     }))
@@ -2604,10 +2909,10 @@ function ReportsScreen({
     return {
       key,
       label: date.toLocaleDateString('id-ID', { month: 'short' }),
-      paid: payments
+      paid: reportPayments
         .filter((payment) => payment.date.startsWith(key))
         .reduce((sum, payment) => sum + payment.amount, 0),
-      invoiced: invoices
+      invoiced: activeInvoices
         .filter((document) => document.date.startsWith(key))
         .reduce((sum, document) => sum + document.grandTotal, 0),
     }
@@ -2634,14 +2939,14 @@ function ReportsScreen({
       icon: CreditCard,
       label: 'Invoice',
       tone: 'bg-brand-50 text-brand-700',
-      value: invoices.length.toString(),
+      value: activeInvoices.length.toString(),
     },
     {
       amount: totalPaid,
       icon: Wallet,
       label: 'Pembayaran',
       tone: 'bg-emerald-50 text-emerald-700',
-      value: payments.length.toString(),
+      value: reportPayments.length.toString(),
     },
     {
       amount: totalOutstanding,
@@ -2652,6 +2957,8 @@ function ReportsScreen({
     },
   ]
   const outstandingQuoteTotal = outstandingQuotes.reduce((sum, document) => sum + document.grandTotal, 0)
+  const hasTrendData = trendMonths.some((item) => item.paid > 0 || item.invoiced > 0)
+  const getTrendHeight = (amount: number) => (amount > 0 ? `${Math.max(8, (amount / trendMax) * 100)}%` : '0%')
 
   const exportReportCsv = async () => {
     const file = new File([buildReportCsv(documents, payments, customers)], `aman-invoice-laporan-${today}.csv`, {
@@ -2712,12 +3019,12 @@ function ReportsScreen({
           return (
             <div key={metric.label} className="panel p-3 sm:p-4">
               <div className="flex items-start gap-3 sm:items-center sm:gap-4">
-                <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${metric.tone}`}>
-                  <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
+                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${metric.tone}`}>
+                  <Icon className="h-4 w-4 sm:h-7 sm:w-7" aria-hidden="true" />
                 </span>
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-slate-600 sm:text-sm">{metric.label}</p>
-                  <p className="mt-1 break-words text-xl font-bold tracking-normal text-slate-950 sm:text-2xl">
+                  <p className="mt-0.5 break-words text-lg font-bold tracking-normal text-slate-950 sm:mt-1 sm:text-2xl">
                     {formatRupiah(metric.amount)}
                   </p>
                   <p className="mt-1 text-xs font-semibold text-slate-400">{metric.value} data tercatat</p>
@@ -2729,12 +3036,12 @@ function ReportsScreen({
       </section>
 
       <section className="panel p-5">
-        <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mb-3 flex flex-col gap-2 sm:mb-5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
           <div>
-            <h2 className="text-lg font-bold tracking-normal">Tren Pendapatan & Tagihan</h2>
-            <p className="text-sm text-slate-500">Perbandingan pembayaran masuk dan invoice 6 bulan terakhir.</p>
+            <h2 className="text-base font-bold tracking-normal sm:text-lg">Tren Pendapatan & Tagihan</h2>
+            <p className="text-xs text-slate-500 sm:text-sm">Perbandingan pembayaran masuk dan invoice 6 bulan terakhir.</p>
           </div>
-          <div className="flex items-center gap-4 text-sm font-semibold text-slate-600">
+          <div className="flex items-center gap-3 text-xs font-semibold text-slate-600 sm:gap-4 sm:text-sm">
             <span className="flex items-center gap-2">
               <span className="h-3 w-3 rounded-full bg-brand-600" />
               Masuk
@@ -2751,37 +3058,39 @@ function ReportsScreen({
               <span key={line} className="block border-t border-slate-100" />
             ))}
           </div>
-          <svg className="pointer-events-none absolute inset-x-4 top-5 h-20 sm:top-7 sm:h-40" viewBox="0 0 100 100" preserveAspectRatio="none">
-            <path d={trendPath} fill="none" stroke="#059669" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
-            {trendMonths.map((item, index) => {
-              const cx = trendMonths.length === 1 ? 8 : 8 + (index * 84) / (trendMonths.length - 1)
-              const cy = 88 - (item.paid / trendMax) * 70
-              return (
-                <circle
-                  key={item.key}
-                  cx={cx}
-                  cy={cy}
-                  fill="white"
-                  r="2.8"
-                  stroke="#059669"
-                  strokeWidth="2"
-                  vectorEffect="non-scaling-stroke"
-                />
-              )
-            })}
-          </svg>
+          {hasTrendData ? (
+            <svg className="pointer-events-none absolute inset-x-4 top-5 h-20 sm:top-7 sm:h-40" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <path d={trendPath} fill="none" stroke="#059669" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+              {trendMonths.map((item, index) => {
+                const cx = trendMonths.length === 1 ? 8 : 8 + (index * 84) / (trendMonths.length - 1)
+                const cy = 88 - (item.paid / trendMax) * 70
+                return (
+                  <circle
+                    key={item.key}
+                    cx={cx}
+                    cy={cy}
+                    fill="white"
+                    r="2.8"
+                    stroke="#059669"
+                    strokeWidth="2"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )
+              })}
+            </svg>
+          ) : null}
           <div className="relative grid h-28 grid-cols-6 items-end gap-2 px-2 pt-6 sm:h-56 sm:gap-3 sm:px-4 sm:pt-12">
             {trendMonths.map((item) => (
               <div key={item.key} className="flex h-full flex-col items-center justify-end gap-2">
                 <div className="flex h-20 items-end gap-1 sm:h-40">
                   <span
                     className="w-3 rounded-t-md bg-brand-600 sm:w-5"
-                    style={{ height: `${Math.max(8, (item.paid / trendMax) * 100)}%` }}
+                    style={{ height: getTrendHeight(item.paid) }}
                     title={`Masuk ${formatRupiah(item.paid)}`}
                   />
                   <span
                     className="w-3 rounded-t-md bg-blue-600 sm:w-5"
-                    style={{ height: `${Math.max(8, (item.invoiced / trendMax) * 100)}%` }}
+                    style={{ height: getTrendHeight(item.invoiced) }}
                     title={`Tagihan ${formatRupiah(item.invoiced)}`}
                   />
                 </div>
@@ -2789,6 +3098,11 @@ function ReportsScreen({
               </div>
             ))}
           </div>
+          {!hasTrendData ? (
+            <p className="absolute inset-x-4 top-24 rounded-lg bg-white/90 p-3 text-center text-sm font-semibold text-slate-500 sm:top-1/2 sm:-translate-y-1/2">
+              Belum ada pembayaran atau invoice pada 6 bulan terakhir.
+            </p>
+          ) : null}
         </div>
       </section>
 
@@ -2800,7 +3114,7 @@ function ReportsScreen({
           </div>
           <div>
             <h2 className="text-xl font-bold tracking-normal">
-              {formatPlainNumber(invoices.length - unpaidInvoices.length)} dari {formatPlainNumber(invoices.length)} invoice sudah lunas
+              {formatPlainNumber(paidInvoices.length)} dari {formatPlainNumber(activeInvoices.length)} invoice aktif sudah lunas
             </h2>
             <p className="mt-2 text-sm text-slate-500">
               Pantau status pembayaran untuk menjaga arus kas tetap sehat.
@@ -2810,7 +3124,7 @@ function ReportsScreen({
             </div>
           </div>
           <div className="grid gap-2">
-            <ReportFollowUpLine icon={CheckCircle2} label="Lunas" tone="brand" value={invoices.length - unpaidInvoices.length} />
+            <ReportFollowUpLine icon={CheckCircle2} label="Lunas" tone="brand" value={paidInvoices.length} />
             <ReportFollowUpLine icon={CalendarClock} label="Belum bayar" tone="amber" value={unpaidInvoices.length} />
             <ReportFollowUpLine icon={Bell} label="Jatuh tempo" tone="red" value={overdueInvoices.length} />
           </div>
@@ -2853,7 +3167,11 @@ function ReportsScreen({
               const latestReminder = latestReminderByDocument.get(document.id)
 
               return (
-                <div key={document.id} className="rounded-lg border border-slate-200 p-4">
+                <div
+                  key={document.id}
+                  className="rounded-lg border border-slate-200 p-4"
+                  style={{ borderLeft: `3px solid ${getStatusAccentColor(document.status)}` }}
+                >
                   <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -2885,22 +3203,30 @@ function ReportsScreen({
                         type="button"
                         className="btn btn-secondary"
                         onClick={() => {
-                          void copyTextToClipboard(message)
-                          void handleReminderAction(document, message, 'copy')
-                          setCopiedReminderId(document.id)
+                          void copyTextToClipboard(message).then((copied) => {
+                            if (copied) {
+                              void handleReminderAction(document, message, 'copy')
+                              setCopiedReminderId(document.id)
+                              return
+                            }
+
+                            setReminderNotice('Salin pesan belum diizinkan browser. Coba lagi atau gunakan WhatsApp.')
+                          })
                         }}
                       >
                         <Clipboard className="h-4 w-4" aria-hidden="true" />
                         {copiedReminderId === document.id ? 'Disalin' : 'Salin'}
                       </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => void handleReminderNotification(document, message)}
-                      >
-                        <Bell className="h-4 w-4" aria-hidden="true" />
-                        Notif
-                      </button>
+                      {canUseWebNotifications ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => void handleReminderNotification(document, message)}
+                        >
+                          <Bell className="h-4 w-4" aria-hidden="true" />
+                          Notif
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="btn btn-primary"
@@ -2951,8 +3277,8 @@ function ReportsScreen({
 
               return (
                 <div key={procurementType} className="rounded-lg border border-slate-200 p-4">
-                  <div className="mb-3 flex items-center justify-between gap-3">
-                    <h3 className="font-bold text-slate-900">{QUOTE_PROCUREMENT_LABEL[procurementType]}</h3>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                    <h3 className="break-words font-bold text-slate-900">{QUOTE_PROCUREMENT_LABEL[procurementType]}</h3>
                     <span className="text-sm font-bold text-brand-700">
                       {formatPlainNumber(procurementQuotes.length)}
                     </span>
@@ -2965,17 +3291,17 @@ function ReportsScreen({
                       const message = buildQuoteFollowUpMessage(document, customer)
 
                       return (
-                        <article key={document.id} className="rounded-lg bg-slate-50 p-4">
+                        <article
+                          key={document.id}
+                          className="rounded-lg bg-slate-50 p-4"
+                          style={{ borderLeft: `3px solid ${getStatusAccentColor(document.status)}` }}
+                        >
                           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
                                 <p className="font-bold">{document.number}</p>
-                                <span className="rounded-full bg-white px-2.5 py-1 text-xs font-semibold text-slate-700">
-                                  {STATUS_LABEL[document.status]}
-                                </span>
-                                <span className="rounded-full bg-white px-2.5 py-1 text-xs font-semibold text-brand-700">
-                                  {QUOTE_APPROVAL_STATUS_LABEL[approval.status]}
-                                </span>
+                                <StatusBadge status={document.status} />
+                                <StatusBadge status={approval.status} />
                               </div>
                               <p className="mt-1 text-sm text-slate-500">
                                 {customer?.name || document.manualPayerName || 'Pelanggan'} - {formatRupiah(document.grandTotal)}
@@ -2988,10 +3314,10 @@ function ReportsScreen({
                                 {followUp.dueDate ? ` - Due ${formatDate(followUp.dueDate)}` : ''}
                               </p>
                             </div>
-                            <div className="flex flex-wrap gap-2">
+                            <div className="flex w-full flex-wrap gap-2 lg:w-auto lg:justify-end">
                               <button
                                 type="button"
-                                className="btn btn-secondary"
+                                className="btn btn-secondary flex-1 lg:flex-none"
                                 onClick={() => onOpenDocument(document.id)}
                               >
                                 <FileText className="h-4 w-4" aria-hidden="true" />
@@ -2999,10 +3325,16 @@ function ReportsScreen({
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-secondary"
+                                className="btn btn-secondary flex-1 lg:flex-none"
                                 onClick={() => {
-                                  void copyTextToClipboard(message)
-                                  setCopiedQuoteId(document.id)
+                                  void copyTextToClipboard(message).then((copied) => {
+                                    if (copied) {
+                                      setCopiedQuoteId(document.id)
+                                      return
+                                    }
+
+                                    setReminderNotice('Salin pesan quote belum diizinkan browser. Coba lagi atau gunakan WhatsApp.')
+                                  })
                                 }}
                               >
                                 <Clipboard className="h-4 w-4" aria-hidden="true" />
@@ -3010,7 +3342,7 @@ function ReportsScreen({
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-primary"
+                                className="btn btn-primary flex-1 lg:flex-none"
                                 onClick={() => openWhatsAppMessage(customer?.phone || '', message)}
                               >
                                 <MessageCircle className="h-4 w-4" aria-hidden="true" />
@@ -3037,7 +3369,7 @@ function ReportsScreen({
         <div className="panel p-5">
           <h2 className="mb-4 flex items-center gap-2 text-lg font-bold tracking-normal">
             <BarChart3 className="h-5 w-5 text-brand-700" aria-hidden="true" />
-            Customer dengan tagihan terbanyak
+            Pelanggan dengan tagihan terbesar
           </h2>
           {customerTotals.some((item) => item.total > 0) ? (
             <div className="space-y-3">
@@ -3046,12 +3378,12 @@ function ReportsScreen({
                 .slice(0, 5)
                 .map((item) => (
                   <div key={item.customer.id} className="rounded-lg border border-slate-200 p-4">
-                    <div className="flex justify-between gap-3">
-                      <div>
-                        <p className="font-bold">{item.customer.name}</p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:justify-between sm:gap-3">
+                      <div className="min-w-0">
+                        <p className="break-words font-bold">{item.customer.name}</p>
                         <p className="text-sm text-slate-500">Piutang {formatRupiah(item.balance)}</p>
                       </div>
-                      <p className="font-bold text-brand-700">{formatRupiah(item.total)}</p>
+                      <p className="shrink-0 font-bold text-brand-700 sm:text-right">{formatRupiah(item.total)}</p>
                     </div>
                   </div>
                 ))}
@@ -3071,14 +3403,14 @@ function ReportsScreen({
               {recentPayments.slice(0, 8).map((payment) => {
                 const invoice = documents.find((document) => document.id === payment.documentId)
                 return (
-                  <div key={payment.id} className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-4">
-                    <div>
-                      <p className="font-bold">{invoice?.number || 'Invoice'}</p>
+                  <div key={payment.id} className="flex flex-col gap-2 rounded-lg border border-slate-200 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                    <div className="min-w-0">
+                      <p className="break-words font-bold">{invoice?.number || 'Invoice'}</p>
                       <p className="text-sm text-slate-500">
                         {formatDate(payment.date)} - {PAYMENT_METHOD_LABEL[payment.method]}
                       </p>
                     </div>
-                    <p className="font-bold text-brand-700">{formatRupiah(payment.amount)}</p>
+                    <p className="shrink-0 font-bold text-brand-700 sm:text-right">{formatRupiah(payment.amount)}</p>
                   </div>
                 )
               })}
@@ -3145,13 +3477,38 @@ function SettingsScreen({
   onRestore: (event: ChangeEvent<HTMLInputElement>) => void
   saveBusinessProfile: (profile: BusinessProfile) => Promise<void>
 }) {
+  type SettingsEditor = 'profile' | 'documents' | 'backup' | 'app'
+
   const [form, setForm] = useState({
     ...businessProfile,
     documentTemplate: businessProfile.documentTemplate || 'simple-green',
     bankAccountsText: businessProfile.bankAccounts.join('\n'),
   })
   const [logoError, setLogoError] = useState('')
-  const [settingsSection, setSettingsSection] = useState<'profile' | 'documents' | 'backup' | 'app'>('profile')
+  const [settingsEditor, setSettingsEditor] = useState<SettingsEditor | null>(null)
+
+  useEffect(() => {
+    if (!settingsEditor) return undefined
+
+    const previousOverflow = document.body.style.overflow
+    const handleBackRequest = (event: Event) => {
+      markBackRequestHandled(event)
+      setSettingsEditor(null)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSettingsEditor(null)
+    }
+
+    document.body.style.overflow = 'hidden'
+    window.addEventListener(INTERNAL_BACK_REQUEST_EVENT, handleBackRequest)
+    window.addEventListener('keydown', handleKeyDown)
+
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener(INTERNAL_BACK_REQUEST_EVENT, handleBackRequest)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [settingsEditor])
 
   const handleLogoUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
@@ -3179,7 +3536,7 @@ function SettingsScreen({
     }
   }
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent, options?: { closeAfterSave?: boolean }) => {
     event.preventDefault()
     const { bankAccountsText, ...profileForm } = form
     await saveBusinessProfile({
@@ -3191,6 +3548,8 @@ function SettingsScreen({
         .map((line) => line.trim())
         .filter(Boolean),
     })
+
+    if (options?.closeAfterSave) setSettingsEditor(null)
   }
 
   const launchReadinessItems = getLaunchReadinessItems({
@@ -3206,20 +3565,31 @@ function SettingsScreen({
   const launchReadinessScore = getLaunchReadinessScore(launchReadinessItems)
   const profileReady = Boolean(form.name.trim() && form.phone.trim())
   const settingsYear = todayISO().slice(0, 4)
-  const cloudStatusLabel = cloudUser ? 'Cloud terhubung' : cloudAuthReady ? 'Belum login cloud' : 'Memeriksa cloud'
+  const cloudStatusLabel = cloudUser ? 'Cloud siap dipakai' : cloudAuthReady ? 'Belum login Google' : 'Memeriksa cloud'
+  const editorTitle = {
+    app: 'Bantuan & Info Aplikasi',
+    backup: 'Backup & Keamanan Data',
+    documents: 'Dokumen & Reminder',
+    profile: 'Profil Usaha',
+  } satisfies Record<SettingsEditor, string>
+  const editorSubtitle = {
+    app: 'Feedback, bantuan, update, dan status aplikasi.',
+    backup: 'Backup lokal, cloud manual, restore, dan audit data.',
+    documents: 'Template dokumen, reminder, dan tampilan dokumen.',
+    profile: 'Identitas usaha yang tampil di quote, invoice, dan kwitansi.',
+  } satisfies Record<SettingsEditor, string>
 
   return (
     <div className="space-y-5">
-      <section className="space-y-4">
+      <section className="space-y-3 sm:space-y-4">
         <SettingsSectionCard
           actionLabel="Edit Profil"
-          active={settingsSection === 'profile'}
+          active={settingsEditor === 'profile'}
           icon={Building2}
-          number="1"
           subtitle={profileReady ? 'Identitas usaha siap dipakai di dokumen.' : 'Lengkapi nama usaha dan WhatsApp.'}
           title="Profil Usaha"
           tone={profileReady ? 'bg-brand-50 text-brand-700' : 'bg-amber-50 text-amber-700'}
-          onAction={() => setSettingsSection('profile')}
+          onAction={() => setSettingsEditor('profile')}
         >
           <div className="grid grid-cols-[80px_minmax(0,1fr)] gap-4 md:grid-cols-[auto_minmax(0,1fr)]">
             <div className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50 text-slate-400 md:h-24 md:w-24">
@@ -3240,13 +3610,12 @@ function SettingsScreen({
 
         <SettingsSectionCard
           actionLabel="Atur Format"
-          active={settingsSection === 'documents'}
+          active={settingsEditor === 'documents'}
           icon={FileText}
-          number="2"
           subtitle="Nomor dokumen otomatis"
           title="Dokumen & Penomoran"
           tone="bg-blue-50 text-blue-700"
-          onAction={() => setSettingsSection('documents')}
+          onAction={() => setSettingsEditor('documents')}
         >
           <div className="grid gap-3 sm:grid-cols-3">
             <SettingsCodePreview label="Invoice" value={`INV-${settingsYear}-0001`} />
@@ -3257,13 +3626,12 @@ function SettingsScreen({
 
         <SettingsSectionCard
           actionLabel="Buka Backup"
-          active={settingsSection === 'backup'}
+          active={settingsEditor === 'backup'}
           icon={ShieldCheck}
-          number="3"
           subtitle="Backup lokal dan cloud manual"
           title="Backup & Keamanan Data"
           tone={dataSafetyReport.hasBlockingIssues ? 'bg-red-50 text-red-700' : 'bg-brand-50 text-brand-700'}
-          onAction={() => setSettingsSection('backup')}
+          onAction={() => setSettingsEditor('backup')}
         >
           <div className="grid gap-3 lg:grid-cols-3">
             <SettingsInfoPill icon={CheckCircle2} label={dataSafetyReport.summary} value="Audit data lokal" />
@@ -3289,13 +3657,12 @@ function SettingsScreen({
 
         <SettingsSectionCard
           actionLabel="Atur Reminder"
-          active={settingsSection === 'documents'}
+          active={settingsEditor === 'documents'}
           icon={Bell}
-          number="4"
           subtitle="Pengingat untuk tagihan dan quote"
           title="Reminder & Notifikasi"
           tone="bg-brand-50 text-brand-700"
-          onAction={() => setSettingsSection('documents')}
+          onAction={() => setSettingsEditor('documents')}
         >
           <div className="divide-y divide-slate-100">
             <SettingsTogglePreview
@@ -3318,13 +3685,12 @@ function SettingsScreen({
 
         <SettingsSectionCard
           actionLabel="Atur Tampilan"
-          active={settingsSection === 'documents'}
+          active={settingsEditor === 'documents'}
           icon={Palette}
-          number="5"
           subtitle="Logo, template, dan warna dokumen"
           title="Tampilan Dokumen"
           tone="bg-emerald-50 text-emerald-700"
-          onAction={() => setSettingsSection('documents')}
+          onAction={() => setSettingsEditor('documents')}
         >
           <div className="grid gap-3 md:grid-cols-3">
             <SettingsPreviewItem icon={ImageIcon} label="Logo usaha" value={form.logoUrl ? 'Sudah ada' : 'Belum diisi'} />
@@ -3339,36 +3705,41 @@ function SettingsScreen({
 
         <SettingsSectionCard
           actionLabel="Buka Bantuan"
-          active={settingsSection === 'app'}
+          active={settingsEditor === 'app'}
           icon={MessageCircle}
-          number="6"
           subtitle="Feedback, bantuan, dan info aplikasi"
           title="Bantuan"
           tone="bg-blue-50 text-blue-700"
-          onAction={() => setSettingsSection('app')}
+          onAction={() => setSettingsEditor('app')}
         >
           <div className="divide-y divide-slate-100">
             <SettingsLinkPreview
               label="Panduan penggunaan"
               value="Pelajari cara memakai AMAN Invoice"
-              onClick={() => setSettingsSection('app')}
+              onClick={() => setSettingsEditor('app')}
             />
             <SettingsLinkPreview
               label="Hubungi bantuan"
               value="Tim AMAN Digital siap membantu"
-              onClick={() => setSettingsSection('app')}
+              onClick={() => openWhatsAppMessage(SUPPORT_WHATSAPP_PHONE, SUPPORT_MESSAGES.help)}
             />
             <SettingsLinkPreview
               label="Tentang aplikasi"
               value="Versi, status beta, dan catatan data lokal"
-              onClick={() => setSettingsSection('app')}
+              onClick={() => setSettingsEditor('app')}
             />
           </div>
         </SettingsSectionCard>
       </section>
 
-      {settingsSection === 'profile' ? (
-        <form className="panel space-y-4 p-5" onSubmit={(event) => void submit(event)}>
+      <SettingsBottomSheet
+        open={settingsEditor !== null}
+        subtitle={settingsEditor ? editorSubtitle[settingsEditor] : ''}
+        title={settingsEditor ? editorTitle[settingsEditor] : ''}
+        onClose={() => setSettingsEditor(null)}
+      >
+      {settingsEditor === 'profile' ? (
+        <form className="space-y-4" onSubmit={(event) => void submit(event, { closeAfterSave: true })}>
           <h2 className="text-lg font-bold tracking-normal">Profil Usaha</h2>
           <section className="rounded-lg border border-slate-200 p-4">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
@@ -3431,8 +3802,8 @@ function SettingsScreen({
         </form>
       ) : null}
 
-      {settingsSection === 'documents' ? (
-        <form className="panel space-y-4 p-5" onSubmit={(event) => void submit(event)}>
+      {settingsEditor === 'documents' ? (
+        <form className="space-y-4" onSubmit={(event) => void submit(event, { closeAfterSave: true })}>
           <h2 className="text-lg font-bold tracking-normal">Dokumen & Reminder</h2>
           <section className="rounded-lg border border-slate-200 p-4">
             <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
@@ -3493,7 +3864,7 @@ function SettingsScreen({
         </form>
       ) : null}
 
-      {settingsSection === 'backup' ? (
+      {settingsEditor === 'backup' ? (
         <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
           <div className="space-y-5">
             <CloudBackupPanel
@@ -3577,7 +3948,7 @@ function SettingsScreen({
         </div>
       ) : null}
 
-      {settingsSection === 'app' ? (
+      {settingsEditor === 'app' ? (
         <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
           <AppInfoPanel />
           <aside className="space-y-5">
@@ -3588,14 +3959,15 @@ function SettingsScreen({
               onCloudPackage={onCloudPackage}
             />
             <section className="panel p-5">
-              <h2 className="text-lg font-bold tracking-normal">PWA + Android</h2>
+              <h2 className="text-lg font-bold tracking-normal">APK Android</h2>
               <p className="mt-2 text-sm text-slate-500">
-                Aplikasi sudah disiapkan sebagai PWA dan bisa disinkronkan ke Capacitor untuk build APK debug.
+                APK memakai package resmi, login native Google, dan asset aplikasi tanpa service worker PWA.
               </p>
             </section>
           </aside>
         </div>
       ) : null}
+      </SettingsBottomSheet>
     </div>
   )
 }
@@ -3605,7 +3977,6 @@ function SettingsSectionCard({
   active,
   children,
   icon: Icon,
-  number,
   onAction,
   subtitle,
   title,
@@ -3615,33 +3986,84 @@ function SettingsSectionCard({
   active: boolean
   children: React.ReactNode
   icon: typeof FileText
-  number: string
   onAction: () => void
   subtitle: string
   title: string
   tone: string
 }) {
   return (
-    <section className={`panel p-5 ${active ? 'border-brand-200 ring-1 ring-brand-100' : ''}`}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-4">
-          <span className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-lg ${tone}`}>
-            <Icon className="h-7 w-7" aria-hidden="true" />
+    <section className={`panel p-4 sm:p-5 ${active ? 'border-brand-200 ring-1 ring-brand-100' : ''}`}>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex min-w-0 items-start gap-3 sm:gap-4">
+          <span className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg sm:h-14 sm:w-14 ${tone}`}>
+            <Icon className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />
           </span>
           <div className="min-w-0">
-            <h2 className="text-lg font-bold tracking-normal text-slate-950 sm:text-xl">
-              {number}. {title}
-            </h2>
-            <p className="mt-1 text-sm text-slate-500">{subtitle}</p>
+            <h2 className="text-base font-bold tracking-normal text-slate-950 sm:text-xl">{title}</h2>
+            <p className="mt-0.5 text-xs text-slate-500 sm:mt-1 sm:text-sm">{subtitle}</p>
           </div>
         </div>
-        <button type="button" className="btn btn-secondary min-h-10 shrink-0 px-3 py-2" onClick={onAction}>
+        <button type="button" className="btn btn-secondary min-h-10 w-full shrink-0 px-3 py-2 sm:w-auto" onClick={onAction}>
           <Edit3 className="h-4 w-4" aria-hidden="true" />
           <span>{actionLabel}</span>
         </button>
       </div>
       <div className="mt-5">{children}</div>
     </section>
+  )
+}
+
+function SettingsBottomSheet({
+  children,
+  onClose,
+  open,
+  subtitle,
+  title,
+}: {
+  children: React.ReactNode
+  onClose: () => void
+  open: boolean
+  subtitle: string
+  title: string
+}) {
+  if (!open) return null
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center sm:items-center"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-sheet-title"
+    >
+      <button
+        type="button"
+        className="absolute inset-0 bg-slate-950/40"
+        aria-label="Tutup panel pengaturan"
+        onClick={onClose}
+      />
+      <section
+        className="relative z-10 flex w-full max-w-4xl flex-col overflow-hidden rounded-t-2xl bg-white shadow-[0_-12px_40px_rgba(15,23,42,0.22)] sm:w-[calc(100%-2rem)] sm:rounded-2xl"
+        style={{ maxHeight: 'calc(92dvh - var(--safe-top) - var(--safe-bottom))' }}
+      >
+        <header className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-100 bg-white px-4 py-3 sm:px-5 sm:py-4">
+          <div className="min-w-0">
+            <h2 id="settings-sheet-title" className="text-base font-bold tracking-normal text-slate-950 sm:text-lg">
+              {title}
+            </h2>
+            {subtitle ? <p className="mt-0.5 text-xs text-slate-500 sm:text-sm">{subtitle}</p> : null}
+          </div>
+          <button type="button" className="icon-btn shrink-0" title="Tutup panel" onClick={onClose}>
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </header>
+        <div
+          className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5"
+          style={{ paddingBottom: 'calc(1rem + var(--safe-bottom))' }}
+        >
+          {children}
+        </div>
+      </section>
+    </div>
   )
 }
 
@@ -3658,7 +4080,7 @@ function SettingsPreviewItem({
     <div className="flex items-start gap-3">
       <Icon className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" aria-hidden="true" />
       <div className="min-w-0">
-        <p className="truncate font-bold text-slate-900">{value}</p>
+        <p className="break-words font-bold text-slate-900">{value}</p>
         <p className="text-xs font-semibold text-slate-500">{label}</p>
       </div>
     </div>
@@ -3690,8 +4112,8 @@ function SettingsInfoPill({
           <Icon className="h-5 w-5" aria-hidden="true" />
         </span>
         <span className="min-w-0">
-          <span className="block truncate font-bold text-slate-900">{label}</span>
-          <span className="block truncate text-sm text-slate-500">{value}</span>
+          <span className="block break-words font-bold text-slate-900">{label}</span>
+          <span className="block break-words text-sm text-slate-500">{value}</span>
         </span>
       </div>
     </div>
@@ -3708,7 +4130,7 @@ function SettingsTogglePreview({
   value: string
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 py-3">
+    <div className="flex items-start justify-between gap-3 py-3">
       <div className="flex min-w-0 items-start gap-3">
         <Icon className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" aria-hidden="true" />
         <div className="min-w-0">
@@ -3716,9 +4138,7 @@ function SettingsTogglePreview({
           <p className="text-sm text-slate-500">{value}</p>
         </div>
       </div>
-      <span className="h-7 w-12 shrink-0 rounded-full bg-brand-600 p-1">
-        <span className="block h-5 w-5 translate-x-5 rounded-full bg-white shadow-sm" />
-      </span>
+      <StatusBadge status="aktif" />
     </div>
   )
 }
@@ -3861,11 +4281,11 @@ function CloudBackupPanel({
       }
     : null
   const statusLabel = !authReady
-    ? 'Login'
+    ? 'Memeriksa cloud'
     : !user
       ? 'Belum login'
       : !cloudHistoryLoaded
-        ? 'Login'
+        ? 'Memuat backup'
         : cloudBackupSummary
           ? 'Backup tersedia'
           : cloudBackupHistory.length
@@ -3888,8 +4308,8 @@ function CloudBackupPanel({
               <p className="font-semibold text-slate-500">Status sinkronisasi</p>
               <p className="mt-1 font-bold text-slate-900">{statusLabel}</p>
             </div>
-            <span className="rounded-full bg-brand-50 px-3 py-1 text-xs font-bold text-brand-700">
-              {user ? `Login sebagai ${accountLabel}` : authReady ? 'Offline cloud' : 'Memeriksa login'}
+            <span className="max-w-full break-words rounded-full bg-brand-50 px-3 py-1 text-right text-xs font-bold text-brand-700">
+              {user ? `Login sebagai ${accountLabel}` : authReady ? 'Cloud belum login' : 'Memeriksa login'}
             </span>
           </div>
         </div>
@@ -3954,7 +4374,7 @@ function CloudBackupPanel({
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <p className="font-bold text-slate-900">{formatCloudBackupTime(backup.updatedAt)}</p>
-                    <p className="mt-1 text-xs font-semibold text-slate-500">{backup.id}</p>
+                    <p className="mt-1 break-all text-xs font-semibold text-slate-500">{backup.id}</p>
                   </div>
                   <button
                     type="button"
@@ -4033,7 +4453,7 @@ function LaunchReadinessPanel({
     <section className="panel p-5">
       <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
         <ShieldCheck className="h-5 w-5 text-brand-700" aria-hidden="true" />
-        Launch Readiness
+        Kesiapan Rilis
       </h2>
       <div className="mt-4 rounded-lg bg-slate-50 p-4">
         <div className="flex items-center justify-between gap-3">
@@ -4071,7 +4491,7 @@ function ProCloudPanel({
   lastBackupAt: string
   onCloudPackage: () => Promise<void>
 }) {
-  const cloudReady = Boolean(lastBackupAt)
+  const localBackupReady = Boolean(lastBackupAt)
   const cloudTarget = [businessProfile.cloudProviderName, businessProfile.cloudBackupFolder]
     .filter(Boolean)
     .join(' - ')
@@ -4080,7 +4500,7 @@ function ProCloudPanel({
     <section className="panel p-5">
       <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
         <Crown className="h-5 w-5 text-brand-700" aria-hidden="true" />
-        Pro & Cloud
+        Mode Data
       </h2>
       <div className="mt-4 rounded-lg border border-slate-200 p-4">
         <div className="flex items-start gap-3">
@@ -4097,14 +4517,14 @@ function ProCloudPanel({
       </div>
       <div className="mt-3 grid gap-2 text-sm">
         <div className="flex items-center justify-between rounded-lg bg-slate-50 p-3">
-          <span className="font-semibold text-slate-600">Cloud backup</span>
-          <span className={cloudReady ? 'font-bold text-brand-700' : 'font-bold text-amber-700'}>
-            {cloudReady ? 'Siap dihubungkan' : 'Butuh backup lokal'}
+          <span className="font-semibold text-slate-600">Backup lokal</span>
+          <span className={localBackupReady ? 'font-bold text-brand-700' : 'font-bold text-amber-700'}>
+            {localBackupReady ? 'Tersedia' : 'Belum ada'}
           </span>
         </div>
         <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3">
           <span className="font-semibold text-slate-600">Target</span>
-          <span className="text-right font-bold text-slate-700">
+          <span className="min-w-0 break-words text-right font-bold text-slate-700">
             {businessProfile.cloudSyncEnabled ? cloudTarget || 'Belum diisi' : 'Nonaktif'}
           </span>
         </div>
@@ -4124,24 +4544,43 @@ function ProCloudPanel({
 function AppInfoPanel() {
   const [updateStatus, setUpdateStatus] = useState('Belum dicek.')
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false)
+  const runtimeLabel = Capacitor.getPlatform() === 'android' ? 'APK Android' : 'PWA / Browser'
+  const firebaseStatus = isFirebaseConfigured ? 'Siap' : 'Config belum lengkap'
+  const buildBugMessage = () =>
+    [
+      'Halo AMAN Digital, saya menemukan kendala di AMAN Invoice.',
+      `Perangkat: ${navigator.platform || 'Belum terdeteksi'}`,
+      `Browser/APK: ${runtimeLabel}`,
+      'Cerita masalah:',
+      '',
+    ].join('\n')
   const supportActions = [
     {
-      label: 'Kirim Feedback via WhatsApp',
-      message: SUPPORT_MESSAGES.feedback,
+      description: 'Saran tampilan, alur, atau fitur yang perlu dibuat lebih enak.',
+      icon: Send,
+      label: 'Kirim Feedback',
+      message: () => SUPPORT_MESSAGES.feedback,
+      tone: 'border-brand-100 bg-brand-50 text-brand-700',
     },
     {
-      label: 'Laporkan Bug via WhatsApp',
-      message: SUPPORT_MESSAGES.bug,
+      description: 'Laporkan error, tombol tidak jalan, atau tampilan yang bermasalah.',
+      icon: AlertTriangle,
+      label: 'Laporkan Bug',
+      message: buildBugMessage,
+      tone: 'border-red-100 bg-red-50 text-red-700',
     },
     {
-      label: 'Minta Bantuan via WhatsApp',
-      message: SUPPORT_MESSAGES.help,
+      description: 'Butuh arahan pakai quote, invoice, backup, atau APK.',
+      icon: MessageCircle,
+      label: 'Minta Bantuan',
+      message: () => SUPPORT_MESSAGES.help,
+      tone: 'border-blue-100 bg-blue-50 text-blue-700',
     },
   ]
 
   const checkForUpdate = async () => {
     if (Capacitor.getPlatform() === 'android' || !('serviceWorker' in navigator)) {
-      setUpdateStatus('Fitur cek update khusus PWA/browser.')
+      setUpdateStatus('Update APK dilakukan dengan memasang file APK terbaru.')
       return
     }
 
@@ -4211,6 +4650,11 @@ function AppInfoPanel() {
   }
 
   const clearPwaCache = async () => {
+    if (Capacitor.getPlatform() === 'android') {
+      setUpdateStatus('Cache PWA tidak aktif di APK build ini. Data dokumen tetap aman.')
+      return
+    }
+
     if (!('caches' in window)) {
       setUpdateStatus('Cache Storage tidak didukung di browser ini.')
       return
@@ -4234,47 +4678,76 @@ function AppInfoPanel() {
   }
 
   return (
-    <section className="panel p-5">
-      <h2 className="flex items-center gap-2 text-lg font-bold tracking-normal">
-        <ShieldCheck className="h-5 w-5 text-brand-700" aria-hidden="true" />
-        Tentang AMAN Invoice
-      </h2>
-      <div className="mt-4 grid gap-2 text-sm">
-        <SummaryLine label="Nama aplikasi" value={APP_NAME} />
-        <SummaryLine label="Versi" value={APP_VERSION} />
-        <SummaryLine label="Status" value={APP_RELEASE_STATUS} />
-        <SummaryLine label="Brand" value="AMAN Digital" />
-        <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3">
-          <span className="text-slate-500">Website</span>
-          <a
-            className="text-right font-semibold text-brand-700"
-            href={APP_WEBSITE_URL}
-            rel="noreferrer"
-            target="_blank"
-          >
-            amandigital.web.id/aman-invoice1
-          </a>
+    <div className="space-y-4">
+      <section className="rounded-lg border border-brand-100 bg-brand-50 p-4">
+        <div className="flex items-start gap-3">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-white text-brand-700">
+            <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold tracking-normal text-slate-950">{APP_NAME}</h2>
+            <p className="mt-1 text-sm text-slate-600">
+              AMAN Digital - {APP_RELEASE_STATUS}. Data tersimpan lokal di perangkat.
+            </p>
+          </div>
         </div>
-      </div>
-      <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
-        Data tersimpan lokal di perangkat. Backup lokal disarankan rutin.
-      </p>
-      <p className="mt-3 rounded-lg bg-brand-50 p-3 text-sm font-semibold text-brand-700">
-        Aplikasi masih tahap pengembangan dan masukan pengguna sangat membantu.
-      </p>
-      <section className="mt-4 rounded-lg border border-slate-200 p-4">
-        <h3 className="text-sm font-bold text-slate-900">Update Aplikasi</h3>
-        <div className="mt-3 grid gap-2 text-sm">
-          <SummaryLine label="Versi saat ini" value={APP_VERSION} />
-          <SummaryLine label="Status update" value={updateStatus} />
+        <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
+          <SummaryLine label="Versi" value={APP_VERSION} />
+          <SummaryLine label="Mode" value={runtimeLabel} />
+          <SummaryLine label="Package APK" value={ANDROID_PACKAGE_ID} />
+          <SummaryLine label="Firebase" value={firebaseStatus} />
+          <SummaryLine label="Brand" value="AMAN Digital" />
+          <div className="flex flex-col gap-1 rounded-lg bg-white p-3">
+            <span className="text-slate-500">Website</span>
+            <a
+              className="break-all font-semibold text-brand-700"
+              href={APP_WEBSITE_URL}
+              rel="noreferrer"
+              target="_blank"
+            >
+              amandigital.web.id/aman-invoice1
+            </a>
+          </div>
         </div>
-        <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">
-          PWA kadang masih menyimpan versi lama karena cache/service worker. Jika aplikasi belum berubah setelah update, gunakan tombol refresh atau bersihkan cache.
+      </section>
+
+      <section className="rounded-lg border border-slate-200 p-4">
+        <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+          <FileText className="h-4 w-4 text-brand-700" aria-hidden="true" />
+          Panduan Cepat
+        </h3>
+        <div className="mt-3 grid gap-2 text-sm text-slate-600">
+          <p className="rounded-lg bg-slate-50 p-3">
+            1. Isi Profil Usaha agar logo, kontak, dan rekening muncul di dokumen.
+          </p>
+          <p className="rounded-lg bg-slate-50 p-3">
+            2. Tambah Pelanggan dan Item agar pembuatan quote/invoice lebih cepat.
+          </p>
+          <p className="rounded-lg bg-slate-50 p-3">
+            3. Gunakan Backup JSON atau Cloud Backup sebelum update APK.
+          </p>
+        </div>
+      </section>
+
+      <section className="rounded-lg border border-slate-200 p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <RotateCcw className="h-4 w-4 text-brand-700" aria-hidden="true" />
+              Update & Cache
+            </h3>
+            <p className="mt-1 text-sm text-slate-500">
+              Pakai ini jika PWA masih menampilkan versi lama.
+            </p>
+          </div>
+          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600">
+            v{APP_VERSION}
+          </span>
+        </div>
+        <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm font-semibold text-slate-600">
+          {updateStatus}
         </p>
-        <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-700">
-          Bersihkan cache hanya menghapus file aplikasi yang tersimpan, bukan data dokumen Anda.
-        </p>
-        <div className="mt-4 space-y-2">
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
           <button
             type="button"
             className="btn btn-secondary w-full"
@@ -4282,32 +4755,60 @@ function AppInfoPanel() {
             onClick={() => void checkForUpdate()}
           >
             <Search className="h-4 w-4" aria-hidden="true" />
-            {isCheckingUpdate ? 'Mengecek...' : 'Cek Update'}
+            {isCheckingUpdate ? 'Mengecek' : 'Cek Update'}
           </button>
           <button type="button" className="btn btn-secondary w-full" onClick={reloadApplication}>
             <RotateCcw className="h-4 w-4" aria-hidden="true" />
-            Muat Ulang Aplikasi
+            Muat Ulang
           </button>
           <button type="button" className="btn btn-secondary w-full" onClick={() => void clearPwaCache()}>
             <Trash2 className="h-4 w-4" aria-hidden="true" />
-            Bersihkan Cache PWA
+            Bersihkan Cache
           </button>
         </div>
+        <p className="mt-3 rounded-lg bg-amber-50 p-3 text-xs font-semibold text-amber-700 sm:text-sm">
+          Bersihkan cache hanya menghapus file aplikasi, bukan data dokumen Anda.
+        </p>
       </section>
-      <div className="mt-4 space-y-2">
-        {supportActions.map((action) => (
-          <button
-            key={action.label}
-            type="button"
-            className="btn btn-secondary w-full"
-            onClick={() => openWhatsAppMessage(SUPPORT_WHATSAPP_PHONE, action.message)}
-          >
-            <MessageCircle className="h-4 w-4" aria-hidden="true" />
-            {action.label}
-          </button>
-        ))}
-      </div>
-    </section>
+
+      <section className="rounded-lg border border-slate-200 p-4">
+        <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+          <MessageCircle className="h-4 w-4 text-brand-700" aria-hidden="true" />
+          Bantuan WhatsApp
+        </h3>
+        <p className="mt-1 text-sm text-slate-500">
+          Masukan pengguna sangat membantu menyempurnakan AMAN Invoice.
+        </p>
+        <div className="mt-3 grid gap-2">
+          {supportActions.map((action) => {
+            const Icon = action.icon
+            return (
+              <button
+                key={action.label}
+                type="button"
+                className={`flex w-full items-start gap-3 rounded-lg border p-3 text-left transition hover:opacity-90 ${action.tone}`}
+                onClick={() => openWhatsAppMessage(SUPPORT_WHATSAPP_PHONE, action.message())}
+              >
+                <Icon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="min-w-0">
+                  <span className="block text-sm font-bold">{action.label}</span>
+                  <span className="mt-0.5 block text-xs font-semibold opacity-80 sm:text-sm">
+                    {action.description}
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </section>
+
+      <section className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+        <h3 className="text-sm font-bold text-slate-900">Catatan Data</h3>
+        <p className="mt-1 text-sm text-slate-500">
+          Data utama tetap lokal di perangkat. Backup JSON atau Cloud Backup manual tetap disarankan rutin sebelum update aplikasi.
+        </p>
+      </section>
+    </div>
   )
 }
 
@@ -4369,6 +4870,11 @@ function DocumentDetailScreen({
   const quoteProcurementLabel =
     document.type === 'quote' ? QUOTE_PROCUREMENT_LABEL[getQuoteProcurementType(document)] : ''
   const isStatusSystemManaged = isSystemManagedStatus(document.type, document.status)
+  const getDocumentDeliveryMessage = (label: string, result: FileDeliveryResult) => {
+    if (result === 'saved') return `${label} disimpan di Documents/aman-invoice.`
+    if (result === 'shared') return `${label} siap dibagikan atau disimpan lewat pilihan Android.`
+    return `${label} berhasil dibuat.`
+  }
 
   const exportImage = async () => {
     const exportNode = exportPreviewRef.current || previewRef.current
@@ -4378,9 +4884,9 @@ function DocumentDetailScreen({
       setBusy(true)
       const file = await nodeToJpgFile(exportNode, jpgFilename)
       const result = await saveOrDownloadFile(file)
-      onShared(result === 'saved' ? 'JPG disimpan di Documents/aman-invoice.' : 'Export JPG berhasil dibuat.')
+      onShared(getDocumentDeliveryMessage('JPG', result))
     } catch {
-      onShareError('Export JPG gagal. Jika di APK, pastikan izin file/storage diberikan.')
+      onShareError('Export JPG gagal. Coba tombol Share PDF atau tutup aplikasi lalu buka kembali.')
     } finally {
       setBusy(false)
     }
@@ -4394,9 +4900,9 @@ function DocumentDetailScreen({
       setBusy(true)
       const file = await nodeToPdfFile(exportNode, pdfFilename)
       const result = await saveOrDownloadFile(file)
-      onShared(result === 'saved' ? 'PDF disimpan di Documents/aman-invoice.' : 'Export PDF berhasil dibuat.')
+      onShared(getDocumentDeliveryMessage('PDF', result))
     } catch {
-      onShareError('Export PDF gagal. Jika di APK, pastikan izin file/storage diberikan.')
+      onShareError('Export PDF gagal. Coba tombol Share PDF atau tutup aplikasi lalu buka kembali.')
     } finally {
       setBusy(false)
     }
@@ -4418,7 +4924,13 @@ function DocumentDetailScreen({
         openWhatsAppMessage(customer?.phone || '', message)
       }
 
-      onShared(result === 'shared' ? 'PDF berhasil dibagikan.' : 'PDF diunduh, WhatsApp dibuka untuk dikirim.')
+      onShared(
+        result === 'shared'
+          ? 'PDF berhasil dibagikan.'
+          : result === 'saved'
+            ? 'PDF disimpan karena share sheet tidak tersedia.'
+            : 'PDF diunduh, WhatsApp dibuka untuk dikirim.',
+      )
     } catch {
       onShareError('Share PDF gagal. Dokumen tetap bisa diexport ke PDF atau JPG.')
     } finally {
@@ -4434,15 +4946,20 @@ function DocumentDetailScreen({
     )
     try {
       const result = await saveOrDownloadFile(file)
-      onShared(result === 'saved' ? 'JSON dokumen disimpan di Documents/aman-invoice.' : 'Export JSON dokumen berhasil dibuat.')
+      onShared(getDocumentDeliveryMessage('JSON dokumen', result))
     } catch {
       onShareError('Export JSON dokumen gagal.')
     }
   }
 
   const copyMessage = async () => {
-    await copyTextToClipboard(message)
-    onShared('Pesan dokumen disalin.')
+    const copied = await copyTextToClipboard(message)
+    if (copied) {
+      onShared('Pesan dokumen disalin.')
+      return
+    }
+
+    onShareError('Salin pesan belum diizinkan browser. Coba lagi atau gunakan tombol WhatsApp.')
   }
 
   const openWhatsApp = () => {
@@ -4473,15 +4990,15 @@ function DocumentDetailScreen({
         </div>
       </section>
 
-      <aside className="space-y-5">
-        <section className="panel space-y-4 p-5">
+      <aside className="space-y-3 sm:space-y-5">
+        <section className="panel space-y-3 p-5 sm:space-y-4">
           <div>
-            <h2 className="text-lg font-bold tracking-normal">Aksi Dokumen</h2>
-            <p className="text-sm text-slate-500">Kirim, simpan, atau proses dokumen ini.</p>
+            <h2 className="text-base font-bold tracking-normal sm:text-lg">Aksi Dokumen</h2>
+            <p className="text-xs text-slate-500 sm:text-sm">Kirim, simpan, atau proses dokumen ini.</p>
           </div>
-          <div className="space-y-2">
+          <div className="space-y-1.5 sm:space-y-2">
             <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Kirim & export</p>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
               <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void sharePdf()}>
                 <Send className="h-4 w-4" aria-hidden="true" />
                 Kirim PDF
@@ -4501,9 +5018,9 @@ function DocumentDetailScreen({
             </div>
           </div>
 
-          <div className="space-y-2 border-t border-slate-200 pt-4">
+          <div className="space-y-1.5 border-t border-slate-200 pt-3 sm:space-y-2 sm:pt-4">
             <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Kelola dokumen</p>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
               <button type="button" className="btn btn-secondary" disabled={Boolean(document.archivedAt)} onClick={onEdit}>
                 <Edit3 className="h-4 w-4" aria-hidden="true" />
                 Edit
@@ -4539,9 +5056,9 @@ function DocumentDetailScreen({
             </button>
           ) : null}
 
-          <details className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+          <details className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 sm:p-3">
             <summary className="cursor-pointer text-sm font-bold text-slate-700">Arsip & hapus</summary>
-            <div className="mt-3 space-y-2">
+            <div className="mt-2 space-y-1.5 sm:mt-3 sm:space-y-2">
               {document.archivedAt ? (
                 <button type="button" className="btn btn-secondary w-full" onClick={() => void onRestore()}>
                   <RotateCcw className="h-4 w-4" aria-hidden="true" />
@@ -4580,8 +5097,8 @@ function DocumentDetailScreen({
           </details>
         </section>
 
-        <section className="panel space-y-3 p-5">
-          <h2 className="text-lg font-bold tracking-normal">Status</h2>
+        <section className="panel space-y-2 p-5 sm:space-y-3">
+          <h2 className="text-base font-bold tracking-normal sm:text-lg">Status</h2>
           <select
             className="field"
             disabled={isStatusSystemManaged}
@@ -4606,15 +5123,15 @@ function DocumentDetailScreen({
         </section>
 
         {quoteApproval && quoteFollowUp ? (
-          <section className="panel space-y-3 p-5">
-            <h2 className="text-lg font-bold tracking-normal">Kontrol Quote</h2>
+          <section className="panel space-y-2 p-5 sm:space-y-3">
+            <h2 className="text-base font-bold tracking-normal sm:text-lg">Kontrol Quote</h2>
             <SummaryLine label="Jenis" value={quoteProcurementLabel} />
             <SummaryLine label="TTD Pelanggan" value={QUOTE_APPROVAL_STATUS_LABEL[quoteApproval.status]} />
             <SummaryLine label="Penandatangan" value={quoteApproval.approverName || 'Belum diisi'} />
             <SummaryLine label="Follow-up" value={QUOTE_FOLLOW_UP_STATUS_LABEL[quoteFollowUp.status]} />
             <SummaryLine label="PIC" value={quoteFollowUp.ownerName || 'Belum diisi'} />
             <SummaryLine label="Due" value={quoteFollowUp.dueDate ? formatDate(quoteFollowUp.dueDate) : 'Belum dijadwalkan'} />
-            <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">
+            <p className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-600 sm:p-3 sm:text-sm">
               {quoteFollowUp.nextAction || 'Next action belum diisi.'}
             </p>
           </section>
@@ -5535,8 +6052,14 @@ function Modal({
   title: string
 }) {
   return (
-    <div className="fixed inset-0 z-40 grid place-items-end bg-slate-950/45 p-0 sm:place-items-center sm:p-4">
-      <div className="max-h-[92vh] w-full overflow-y-auto rounded-t-xl bg-white p-5 shadow-soft sm:max-w-lg sm:rounded-xl">
+    <div
+      className="fixed inset-0 z-40 grid place-items-end bg-slate-950/45 p-0 sm:place-items-center sm:p-4"
+      style={{ paddingTop: 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }}
+    >
+      <div
+        className="w-full overflow-y-auto rounded-t-xl bg-white p-5 shadow-soft sm:max-w-lg sm:rounded-xl"
+        style={{ maxHeight: 'calc(92dvh - var(--safe-top) - var(--safe-bottom))' }}
+      >
         <div className="mb-4 flex items-center justify-between gap-3">
           <h2 className="text-lg font-bold tracking-normal">{title}</h2>
           <button type="button" className="icon-btn" title="Tutup" onClick={onClose}>
@@ -5551,9 +6074,11 @@ function Modal({
 
 function SummaryLine({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
   return (
-    <div className={`flex justify-between gap-3 text-sm ${strong ? 'text-base font-bold' : ''}`}>
-      <span className="text-slate-500">{label}</span>
-      <span className={strong ? 'text-brand-700' : 'font-semibold text-slate-900'}>{value}</span>
+    <div className={`flex flex-col gap-1 text-sm sm:flex-row sm:items-start sm:justify-between sm:gap-3 ${strong ? 'text-base font-bold' : ''}`}>
+      <span className="text-slate-500 sm:shrink-0">{label}</span>
+      <span className={`min-w-0 break-words sm:text-right ${strong ? 'text-brand-700' : 'font-semibold text-slate-900'}`}>
+        {value}
+      </span>
     </div>
   )
 }

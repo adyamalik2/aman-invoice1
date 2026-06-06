@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createEmptyBusinessProfile, normalizeBusinessProfile } from '../src/constants/app'
-import type { BusinessDocument, Customer, DocumentLineItem, Payment, ReminderLog } from '../src/types'
-import { createBackupPayload, parseBackupPayload } from '../src/utils/backup'
+import type { BusinessDocument, CatalogItem, Customer, DocumentLineItem, Payment, ReminderLog } from '../src/types'
+import { createBackupPayload, getBackupCounts, normalizeBackupData, parseBackupPayload } from '../src/utils/backup'
 import {
   applyPaymentsToDocument,
   assertPaymentWithinInvoiceBalance,
@@ -14,7 +14,9 @@ import {
   buildCloudBackupDocument,
   buildCloudBackupHistoryDocument,
   buildCloudBackupHistoryId,
+  buildCloudBackupHistoryIdWithSuffix,
   buildCloudBackupSummary,
+  createCloudBackupHistoryIdSuffix,
   getCloudRestoreSummary,
   isCloudBackupHistoryDocument,
 } from '../src/utils/cloudBackup'
@@ -140,6 +142,18 @@ const customer = (patch: Partial<Customer> = {}): Customer => ({
   ...patch,
 })
 
+const catalogItem = (patch: Partial<CatalogItem> = {}): CatalogItem => ({
+  id: 'item_001',
+  name: 'Jasa Service',
+  type: 'service',
+  unit: 'jasa',
+  defaultPrice: 450000,
+  description: '',
+  createdAt: '2026-06-01T00:00:00.000Z',
+  updatedAt: '2026-06-01T00:00:00.000Z',
+  ...patch,
+})
+
 describe('document calculations', () => {
   it('calculates subtotal, discounts, tax, and remaining amount', () => {
     const totals = calculateTotals([line({ discount: 50000 })], 100000, 10, 300000)
@@ -196,6 +210,15 @@ describe('document calculations', () => {
       nextPaidAmount: 900000,
       overpaidAmount: 0,
     })
+  })
+
+  it('rejects invalid payment amounts before saving', () => {
+    expect(() => assertPaymentWithinInvoiceBalance(invoice(), [], Number.NaN)).toThrow(
+      'Jumlah pembayaran harus lebih dari 0.',
+    )
+    expect(() => assertPaymentWithinInvoiceBalance(invoice(), [], Number.POSITIVE_INFINITY)).toThrow(
+      'Jumlah pembayaran harus lebih dari 0.',
+    )
   })
 })
 
@@ -263,6 +286,23 @@ describe('document numbers', () => {
     expect(duplicate.quoteFollowUp).toMatchObject({ nextAction: '', ownerName: '', status: 'open' })
   })
 
+  it('keeps duplicated receipts fully paid with no remaining balance', () => {
+    const sourceReceipt = invoice({
+      type: 'receipt',
+      number: 'RCP-2026-0001',
+      status: 'issued',
+      paidAmount: 900000,
+      remainingAmount: 0,
+    })
+    const duplicate = prepareDuplicatedDocument(sourceReceipt, [sourceReceipt], 'doc_receipt_dup', '2026-06-01T01:00:00.000Z')
+
+    expect(duplicate.number).toBe('RCP-2026-0002')
+    expect(duplicate.status).toBe('issued')
+    expect(duplicate.paidAmount).toBe(900000)
+    expect(duplicate.remainingAmount).toBe(0)
+    expect(duplicate.paymentId).toBeNull()
+  })
+
   it('returns a follow-up status for converted quotes when their source invoice is deleted', () => {
     expect(getQuoteStatusAfterSourceInvoiceDelete(quote({ status: 'converted' }))).toBe('sent')
     expect(
@@ -313,6 +353,29 @@ describe('formatting and backup', () => {
     expect(parsed.data.businessProfile.documentTemplate).toBe('simple-green')
     expect(parsed.data.reminderLogs).toHaveLength(1)
     expect(parsed.data.documents).toEqual([])
+  })
+
+  it('normalizes partial backup data before counting rows', () => {
+    const normalized = normalizeBackupData({
+      businessProfile: createEmptyBusinessProfile(),
+      customers: [customer()],
+      documents: [invoice()],
+    })
+    const counts = getBackupCounts({
+      customers: [customer()],
+      documents: [invoice()],
+    })
+
+    expect(normalized.items).toEqual([])
+    expect(normalized.payments).toEqual([])
+    expect(normalized.reminderLogs).toEqual([])
+    expect(counts).toMatchObject({
+      customers: 1,
+      documents: 1,
+      items: 0,
+      payments: 0,
+      reminderLogs: 0,
+    })
   })
 
   it('restores old backups without reminder logs', () => {
@@ -402,6 +465,34 @@ describe('data safety reports', () => {
     expect(audit.version).toBe('aman-data-safety-report-v1')
   })
 
+  it('keeps legacy data without reminder logs safe for data safety reports', () => {
+    const payload = createBackupPayload(createEmptyBusinessProfile(), [customer()], [], [invoice()], [])
+    const legacyData = { ...payload.data } as Record<string, unknown>
+    delete legacyData.reminderLogs
+    const report = getDataSafetyReport(legacyData as Parameters<typeof getDataSafetyReport>[0])
+
+    expect(report.hasBlockingIssues).toBe(false)
+    expect(report.counts.reminderLogs).toBe(0)
+  })
+
+  it('blocks restore when core records have empty IDs', () => {
+    const report = getDataSafetyReport({
+      businessProfile: createEmptyBusinessProfile(),
+      customers: [customer({ id: '' })],
+      documents: [invoice()],
+      items: [catalogItem({ id: '' })],
+      payments: [{ ...payment(50000), id: '' }],
+      reminderLogs: [{ ...reminderLog(), id: '' }],
+    })
+    const issueIds = report.issues.map((issue) => issue.id)
+
+    expect(report.hasBlockingIssues).toBe(true)
+    expect(issueIds).toContain('customer-empty-id-0')
+    expect(issueIds).toContain('item-empty-id-0')
+    expect(issueIds).toContain('payment-empty-id-0')
+    expect(issueIds).toContain('reminder-empty-id-0')
+  })
+
   it('warns when quote and invoice conversion links are broken', () => {
     const convertedQuote = quote({
       id: 'quote_001',
@@ -439,6 +530,75 @@ describe('data safety reports', () => {
     expect(brokenReport.issues.map((issue) => issue.id)).toContain('quote-converted-missing-invoice-quote_001')
     expect(brokenReport.issues.map((issue) => issue.id)).toContain('invoice-missing-source-quote-invoice_missing_quote')
   })
+
+  it('warns when invoice status and remaining balance do not match', () => {
+    const report = getDataSafetyReport({
+      businessProfile: createEmptyBusinessProfile(),
+      customers: [customer()],
+      documents: [
+        invoice({ id: 'invoice_paid_balance', remainingAmount: 200000, status: 'paid' }),
+        invoice({ id: 'invoice_zero_balance', remainingAmount: 0, status: 'partial' }),
+      ],
+      items: [],
+      payments: [],
+      reminderLogs: [],
+    })
+
+    expect(report.hasBlockingIssues).toBe(false)
+    expect(report.issues.map((issue) => issue.id)).toContain('invoice-paid-with-balance-invoice_paid_balance')
+    expect(report.issues.map((issue) => issue.id)).toContain('invoice-unpaid-without-balance-invoice_zero_balance')
+  })
+
+  it('warns when receipt balances are not fully paid', () => {
+    const report = getDataSafetyReport({
+      businessProfile: createEmptyBusinessProfile(),
+      customers: [customer()],
+      documents: [
+        invoice({
+          id: 'receipt_bad_balance',
+          type: 'receipt',
+          number: 'RCP-2026-0001',
+          paidAmount: 0,
+          remainingAmount: 900000,
+          status: 'issued',
+        }),
+      ],
+      items: [],
+      payments: [],
+      reminderLogs: [],
+    })
+
+    expect(report.hasBlockingIssues).toBe(false)
+    expect(report.issues.map((issue) => issue.id)).toContain('receipt-balance-invalid-receipt_bad_balance')
+  })
+
+  it('blocks restore when document financial values are not finite', () => {
+    const report = getDataSafetyReport({
+      businessProfile: createEmptyBusinessProfile(),
+      customers: [customer()],
+      documents: [invoice({ id: 'invoice_invalid_number', grandTotal: Number.NaN })],
+      items: [],
+      payments: [],
+      reminderLogs: [],
+    })
+
+    expect(report.hasBlockingIssues).toBe(true)
+    expect(report.issues.map((issue) => issue.id)).toContain('document-negative-total-invoice_invalid_number')
+  })
+
+  it('blocks restore when payment amounts are not finite', () => {
+    const report = getDataSafetyReport({
+      businessProfile: createEmptyBusinessProfile(),
+      customers: [customer()],
+      documents: [invoice()],
+      items: [],
+      payments: [{ ...payment(50000), id: 'pay_invalid_number', amount: Number.POSITIVE_INFINITY }],
+      reminderLogs: [],
+    })
+
+    expect(report.hasBlockingIssues).toBe(true)
+    expect(report.issues.map((issue) => issue.id)).toContain('payment-invalid-amount-pay_invalid_number')
+  })
 })
 
 describe('export and share helpers', () => {
@@ -447,6 +607,7 @@ describe('export and share helpers', () => {
     expect(buildWhatsAppUrl('', 'Halo')).toBe('https://wa.me/?text=Halo')
     expect(normalizeWhatsAppPhone('812-3456-7890')).toBe('6281234567890')
     expect(buildDocumentMessage(invoice(), customer())).toContain('Jatuh tempo: 08 Jun 2026.')
+    expect(buildDocumentMessage(invoice({ status: 'cancelled' }), customer())).toContain('Status: Dibatalkan.')
   })
 
   it('builds Android WhatsApp intent URLs with web fallback', () => {
@@ -553,6 +714,43 @@ describe('export and share helpers', () => {
     )
   })
 
+  it('excludes cancelled invoices and their payments from report totals', () => {
+    const activeInvoice = invoice({ id: 'doc_active', grandTotal: 500000, remainingAmount: 200000 })
+    const cancelledInvoice = invoice({
+      id: 'doc_cancelled',
+      grandTotal: 900000,
+      paidAmount: 900000,
+      remainingAmount: 0,
+      status: 'cancelled',
+    })
+    const reportCsv = buildReportCsv(
+      [activeInvoice, cancelledInvoice],
+      [
+        { ...payment(300000), id: 'pay_active', documentId: 'doc_active' },
+        { ...payment(900000), id: 'pay_cancelled', documentId: 'doc_cancelled' },
+      ],
+      new Map([[customer().id, customer()]]),
+    )
+
+    expect(reportCsv).toContain('Invoice,1,500000')
+    expect(reportCsv).toContain('Pembayaran Masuk,1,300000')
+    expect(reportCsv).toContain('Belum Dibayar,1,200000')
+    expect(reportCsv).toContain('Budi Santoso,1,200000')
+  })
+
+  it('excludes cancelled invoices from customer CSV financial totals', () => {
+    const activeInvoice = invoice({ grandTotal: 500000, remainingAmount: 200000 })
+    const cancelledInvoice = invoice({
+      grandTotal: 900000,
+      paidAmount: 900000,
+      remainingAmount: 0,
+      status: 'cancelled',
+    })
+    const csv = buildCustomersCsv([customer()], [activeInvoice, cancelledInvoice])
+
+    expect(csv).toContain('Budi Santoso,CV Budi,081234567890,budi@example.test,Bandung,2,1,500000,200000')
+  })
+
   it('builds customer statement message, CSV, and JSON exports', () => {
     const documents = [invoice({ paidAmount: 300000, remainingAmount: 600000 })]
     const summary = getCustomerStatementSummary(documents)
@@ -565,9 +763,27 @@ describe('export and share helpers', () => {
 
     expect(summary.outstanding).toBe(600000)
     expect(message).toContain('Sisa piutang: Rp600.000')
+    expect(message).toContain('(Invoice, Belum Lunas, 01 Jun 2026)')
     expect(csv).toContain('Invoice,INV-2026-0001')
     expect(parsed.version).toBe('aman-customer-statement-v1')
     expect(parsed.data.summary.outstanding).toBe(600000)
+  })
+
+  it('excludes cancelled invoices from customer statement totals', () => {
+    const documents = [
+      invoice({ grandTotal: 500000, paidAmount: 300000, remainingAmount: 200000 }),
+      invoice({ grandTotal: 900000, paidAmount: 900000, remainingAmount: 0, status: 'cancelled' }),
+    ]
+    const summary = getCustomerStatementSummary(documents)
+    const message = buildCustomerStatementMessage(customer(), documents)
+
+    expect(summary.invoiceCount).toBe(1)
+    expect(summary.totalInvoiced).toBe(500000)
+    expect(summary.totalPaid).toBe(300000)
+    expect(summary.outstanding).toBe(200000)
+    expect(message).toContain('Total invoice: Rp500.000')
+    expect(message).toContain('Sisa piutang: Rp200.000')
+    expect(message).toContain('(Invoice, Dibatalkan, 01 Jun 2026)')
   })
 
   it('builds cloud handoff packages from backup payloads', () => {
@@ -625,6 +841,34 @@ describe('export and share helpers', () => {
     expect(restoredBackup.data.documents[0].number).toBe('INV-2026-0001')
   })
 
+  it('normalizes legacy cloud backups without reminder logs before restore', () => {
+    const backup = createBackupPayload(createEmptyBusinessProfile(), [customer()], [], [invoice()], [payment(300000)])
+    const cloudBackup = buildCloudBackupDocument(
+      backup,
+      {
+        displayName: null,
+        email: 'owner@example.test',
+        photoURL: null,
+        uid: 'owner_001',
+      },
+      '1.2.0',
+      '2026-06-01T00:00:00.000Z',
+      '2026-06-02T00:00:00.000Z',
+    )
+    const legacyData = { ...cloudBackup.data } as Record<string, unknown>
+    delete legacyData.reminderLogs
+    const legacyCloudBackup = {
+      ...cloudBackup,
+      data: legacyData,
+    } as unknown as Parameters<typeof getCloudRestoreSummary>[0]
+    const summary = getCloudRestoreSummary(legacyCloudBackup)
+    const restoredBackup = buildBackupPayloadFromCloudDocument(legacyCloudBackup)
+
+    expect(summary.counts.reminderLogs).toBe(0)
+    expect(restoredBackup.data.reminderLogs).toEqual([])
+    expect(restoredBackup.integrity.counts.reminderLogs).toBe(0)
+  })
+
   it('builds cloud backup summaries and deterministic history ids', () => {
     const backup = createBackupPayload(createEmptyBusinessProfile(), [customer()], [], [invoice()], [payment(300000)])
     const summary = buildCloudBackupSummary(backup.data)
@@ -636,6 +880,17 @@ describe('export and share helpers', () => {
       paymentsCount: 1,
     })
     expect(buildCloudBackupHistoryId('2026-06-03T09:08:07.000Z')).toBe('backup_20260603_090807')
+    expect(buildCloudBackupHistoryId('2026-06-03T09:08:07.123Z')).toBe('backup_20260603_090807_123')
+    expect(buildCloudBackupHistoryId('2026-06-03T09:08:07.124Z')).not.toBe(
+      buildCloudBackupHistoryId('2026-06-03T09:08:07.123Z'),
+    )
+    expect(buildCloudBackupHistoryIdWithSuffix('2026-06-03T09:08:07.000Z', 'abc-123!')).toBe(
+      'backup_20260603_090807_abc123',
+    )
+    expect(buildCloudBackupHistoryIdWithSuffix('2026-06-03T09:08:07.123Z', 'abc123')).toBe(
+      'backup_20260603_090807_123_abc123',
+    )
+    expect(createCloudBackupHistoryIdSuffix()).toMatch(/^[a-z0-9]{7}$/)
   })
 
   it('creates cloud backup history restore points from local backup data', () => {

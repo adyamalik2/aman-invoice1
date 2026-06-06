@@ -84,7 +84,7 @@ export const assertPaymentWithinInvoiceBalance = (
 ): PaymentBalanceCheck => {
   const safeAmount = Number(amount || 0)
 
-  if (safeAmount <= 0) {
+  if (!Number.isFinite(safeAmount) || safeAmount <= 0) {
     throw new Error('Jumlah pembayaran harus lebih dari 0.')
   }
 

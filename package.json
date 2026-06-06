@@ -1,7 +1,7 @@
 {
   "name": "aman-invoice",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,10 +15,13 @@
     "cap:sync": "cap sync android",
     "android:debug": "cd android && gradlew.bat assembleDebug",
     "android:release": "cd android && gradlew.bat assembleRelease",
-    "android:verify-release": "powershell -ExecutionPolicy Bypass -File scripts/verify-release-apk.ps1"
+    "android:verify-release": "powershell -ExecutionPolicy Bypass -File scripts/verify-release-apk.ps1",
+    "capacitor:copy:after": "node scripts/prepare-android-assets.mjs",
+    "capacitor:sync:after": "node scripts/prepare-android-assets.mjs"
   },
   "dependencies": {
     "@capacitor-firebase/authentication": "^8.2.0",
+    "@capacitor/app": "^8.0.0",
     "@capacitor/core": "^8.3.4",
     "@capacitor/filesystem": "^8.1.2",
     "@capacitor/share": "^8.0.1",

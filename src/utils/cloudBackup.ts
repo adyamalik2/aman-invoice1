@@ -1,6 +1,6 @@
 import { APP_NAME, BACKUP_VERSION } from '../constants/app'
 import type { BackupDataCounts, BackupIntegrity, BackupPayload } from '../types'
-import { createBackupIntegrity, getBackupCounts } from './backup'
+import { createBackupIntegrity, getBackupCounts, normalizeBackupData } from './backup'
 
 export interface CloudBackupUser {
   displayName: string | null
@@ -61,8 +61,34 @@ export const buildCloudBackupSummary = (data: BackupPayload['data']): CloudBacku
 }
 
 export const buildCloudBackupHistoryId = (createdAt = new Date().toISOString()): string => {
-  const timestamp = createdAt.replace(/\D/g, '').slice(0, 14).padEnd(14, '0')
-  return `backup_${timestamp.slice(0, 8)}_${timestamp.slice(8, 14)}`
+  const timestamp = createdAt.replace(/\D/g, '').padEnd(17, '0')
+  const baseId = `backup_${timestamp.slice(0, 8)}_${timestamp.slice(8, 14)}`
+  const millisecondSuffix = timestamp.slice(14, 17)
+
+  return millisecondSuffix === '000' ? baseId : `${baseId}_${millisecondSuffix}`
+}
+
+export const buildCloudBackupHistoryIdWithSuffix = (
+  createdAt = new Date().toISOString(),
+  suffix = '',
+): string => {
+  const baseId = buildCloudBackupHistoryId(createdAt)
+  const safeSuffix = suffix.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)
+
+  return safeSuffix ? `${baseId}_${safeSuffix}` : baseId
+}
+
+export const createCloudBackupHistoryIdSuffix = (): string => {
+  if (globalThis.crypto?.getRandomValues) {
+    const values = new Uint32Array(1)
+    globalThis.crypto.getRandomValues(values)
+    return values[0].toString(36).padStart(7, '0').slice(-7)
+  }
+
+  return Math.floor(Math.random() * 0xffffffff)
+    .toString(36)
+    .padStart(7, '0')
+    .slice(-7)
 }
 
 export const buildCloudBackupDocument = (
@@ -88,13 +114,14 @@ export const buildCloudBackupHistoryDocument = (
   user: CloudBackupUser,
   appVersion: string,
   createdAt = new Date().toISOString(),
+  idSuffix = '',
 ): CloudBackupHistoryDocument => ({
   appName: APP_NAME,
   appVersion,
   backupVersion: BACKUP_VERSION,
   createdAt,
   data: backupPayload.data,
-  id: buildCloudBackupHistoryId(createdAt),
+  id: buildCloudBackupHistoryIdWithSuffix(createdAt, idSuffix),
   integrity: backupPayload.integrity || createBackupIntegrity(backupPayload.data),
   localBackupExportedAt: backupPayload.exportedAt,
   summary: buildCloudBackupSummary(backupPayload.data),
@@ -104,15 +131,19 @@ export const buildCloudBackupHistoryDocument = (
 
 export const buildBackupPayloadFromCloudDocument = (
   cloudBackup: CloudRestorableBackup,
-): BackupPayload => ({
-  version: cloudBackup.backupVersion,
-  exportedAt: cloudBackup.updatedAt || cloudBackup.createdAt,
-  integrity: cloudBackup.integrity || createBackupIntegrity(cloudBackup.data),
-  data: cloudBackup.data,
-})
+): BackupPayload => {
+  const data = normalizeBackupData(cloudBackup.data)
+
+  return {
+    version: cloudBackup.backupVersion,
+    exportedAt: cloudBackup.updatedAt || cloudBackup.createdAt,
+    integrity: createBackupIntegrity(data),
+    data,
+  }
+}
 
 export const getCloudRestoreSummary = (cloudBackup: CloudRestorableBackup): CloudRestoreSummary => ({
-  counts: getBackupCounts(cloudBackup.data),
+  counts: getBackupCounts(normalizeBackupData(cloudBackup.data)),
   updatedAt: cloudBackup.updatedAt || cloudBackup.createdAt,
 })
 

@@ -108,7 +108,9 @@ export const buildCustomersCsv = (
 
   const rows = customers.map((customer) => {
     const customerDocuments = documents.filter((document) => document.customerId === customer.id)
-    const invoices = customerDocuments.filter((document) => document.type === 'invoice')
+    const invoices = customerDocuments.filter(
+      (document) => document.type === 'invoice' && document.status !== 'cancelled',
+    )
 
     return [
       customer.name,
@@ -134,22 +136,23 @@ export const buildReportCsv = (
   customers: Map<string, Customer>,
 ): string => {
   const invoices = documents.filter((document) => document.type === 'invoice')
+  const activeInvoices = invoices.filter((document) => document.status !== 'cancelled')
+  const activeInvoiceIds = new Set(activeInvoices.map((document) => document.id))
+  const reportPayments = payments.filter((payment) => activeInvoiceIds.has(payment.documentId))
   const quotes = documents.filter((document) => document.type === 'quote')
-  const unpaidInvoices = invoices.filter(
-    (document) => document.remainingAmount > 0 && document.status !== 'cancelled',
-  )
+  const unpaidInvoices = activeInvoices.filter((document) => document.remainingAmount > 0)
   const outstandingQuotes = getOutstandingQuotes(documents)
   const rows = [
     ['Metrik', 'Jumlah', 'Nilai'],
     ['Penawaran', quotes.length, quotes.reduce((sum, document) => sum + document.grandTotal, 0)],
-    ['Invoice', invoices.length, invoices.reduce((sum, document) => sum + document.grandTotal, 0)],
-    ['Pembayaran Masuk', payments.length, payments.reduce((sum, payment) => sum + payment.amount, 0)],
+    ['Invoice', activeInvoices.length, activeInvoices.reduce((sum, document) => sum + document.grandTotal, 0)],
+    ['Pembayaran Masuk', reportPayments.length, reportPayments.reduce((sum, payment) => sum + payment.amount, 0)],
     ['Belum Dibayar', unpaidInvoices.length, unpaidInvoices.reduce((sum, document) => sum + document.remainingAmount, 0)],
     ['Outstanding Quote', outstandingQuotes.length, outstandingQuotes.reduce((sum, document) => sum + document.grandTotal, 0)],
     [],
     ['Pelanggan', 'Invoice', 'Piutang'],
     ...[...customers.values()].map((customer) => {
-      const customerInvoices = invoices.filter((document) => document.customerId === customer.id)
+      const customerInvoices = activeInvoices.filter((document) => document.customerId === customer.id)
       return [
         customer.name,
         customerInvoices.length,
