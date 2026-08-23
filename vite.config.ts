@@ -25,13 +25,15 @@ export default defineConfig({
         background_color: '#F8FAFC',
         display: 'standalone',
         start_url: './',
+        // Sebelumnya hanya favicon.svg bawaan template (mark ungu #863bff, tidak
+        // sesuai brand) dengan purpose 'any maskable' sekaligus. Chrome memang
+        // menerima SVG sizes="any", tapi PNG 192/512 jauh lebih andal saat
+        // di-install, dan 'maskable' butuh berkas TERPISAH karena logonya harus
+        // dikecilkan supaya tidak terpotong saat launcher memangkasnya jadi bulat.
         icons: [
-          {
-            src: 'favicon.svg',
-            sizes: 'any',
-            type: 'image/svg+xml',
-            purpose: 'any maskable',
-          },
+          { src: 'icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: 'icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
         ],
       },
       workbox: {

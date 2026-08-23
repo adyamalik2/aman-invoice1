@@ -2,8 +2,14 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" href="./icon-192.png" />
+    <!-- iOS mengabaikan icons di manifest untuk "Add to Home Screen"; tanpa baris
+         ini ikon di layar utama iPhone jadi tangkapan layar, bukan logo. -->
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="AMAN Invoice" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Menyamakan warna bilah browser Android dengan theme_color di manifest. -->
+    <meta name="theme-color" content="#0B8F4D" />
     <meta
       name="description"
       content="AMAN Invoice membantu membuat penawaran, tagihan, dan kwitansi untuk usaha kecil."
