@@ -79,6 +79,7 @@ export function AppShell({
               type="button"
               className={`${utilityButtonClass} ${isHome ? 'hidden sm:inline-flex' : 'inline-flex'}`}
               title="Cari dokumen"
+              aria-label="Cari dokumen"
               onClick={() => onNavigate('documents')}
             >
               <Search className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
@@ -87,6 +88,7 @@ export function AppShell({
               type="button"
               className={`relative ${utilityButtonClass} ${isHome ? 'hidden sm:inline-flex' : 'inline-flex'}`}
               title="Lihat tindak lanjut"
+              aria-label="Lihat tindak lanjut"
               onClick={() => onNavigate('reports')}
             >
               <Bell className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
@@ -100,6 +102,7 @@ export function AppShell({
               type="button"
               className={quickButtonClass}
               title="Buat dokumen"
+              aria-label="Buat dokumen"
               onClick={onQuickAction}
             >
               <Plus className="h-5 w-5 sm:h-7 sm:w-7" aria-hidden="true" />

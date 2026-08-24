@@ -2315,7 +2315,7 @@ function CustomersScreen({
                           </p>
                         </div>
                         <div className="flex items-center justify-end gap-2">
-                          <button type="button" className="icon-btn" title="Edit pelanggan" onClick={() => editCustomer(customer)}>
+                          <button type="button" className="icon-btn" title="Edit pelanggan" aria-label="Edit pelanggan" onClick={() => editCustomer(customer)}>
                             <Edit3 className="h-4 w-4" aria-hidden="true" />
                           </button>
                           <button
@@ -2467,6 +2467,7 @@ function CustomersScreen({
                   type="button"
                   className="icon-btn"
                   title="Tutup form"
+                  aria-label="Tutup form"
                   onClick={() => {
                     setEditingItemId(undefined)
                     setItemForm(emptyItemForm)
@@ -2538,7 +2539,7 @@ function CustomersScreen({
                           {item.type === 'service' ? 'Jasa' : 'Barang'} - {item.unit} - {formatRupiah(item.defaultPrice)}
                         </p>
                       </div>
-                      <button type="button" className="icon-btn" title="Edit item" onClick={() => editItem(item)}>
+                      <button type="button" className="icon-btn" title="Edit item" aria-label="Edit item" onClick={() => editItem(item)}>
                         <Edit3 className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
@@ -2719,7 +2720,7 @@ function CustomerDetailPanel({
             Edit
           </button>
           {showClose ? (
-            <button type="button" className="icon-btn" title="Tutup detail" onClick={onClose}>
+            <button type="button" className="icon-btn" title="Tutup detail" aria-label="Tutup detail" onClick={onClose}>
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           ) : null}
@@ -4052,7 +4053,7 @@ function SettingsBottomSheet({
             </h2>
             {subtitle ? <p className="mt-0.5 text-xs text-slate-500 sm:text-sm">{subtitle}</p> : null}
           </div>
-          <button type="button" className="icon-btn shrink-0" title="Tutup panel" onClick={onClose}>
+          <button type="button" className="icon-btn shrink-0" title="Tutup panel" aria-label="Tutup panel" onClick={onClose}>
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </header>
@@ -5583,6 +5584,7 @@ function DocumentFormScreen({
                         type="button"
                         className="icon-btn"
                         title="Hapus item"
+                        aria-label="Hapus item"
                         onClick={() => setLines(lines.filter((item) => item.id !== line.id))}
                       >
                         <X className="h-4 w-4" aria-hidden="true" />
@@ -5634,8 +5636,18 @@ function DocumentFormScreen({
           </div>
 
           <div className="panel space-y-4 p-5">
-            <h2 className="text-lg font-bold tracking-normal">Catatan</h2>
-            <textarea className="field min-h-28" value={notes} onChange={(event) => setNotes(event.target.value)} />
+            {/* Heading dijadikan label terhubung lewat id: sebelumnya textarea
+                ini tidak punya nama aksesibel sama sekali (heading biasa tidak
+                terhubung secara programatik). Dua textarea catatan lain di form
+                ini sudah memakai pola <label>, ini yang terlewat. */}
+            <h2 id="doc-notes-label" className="text-lg font-bold tracking-normal">Catatan</h2>
+            <textarea
+              id="doc-notes"
+              aria-labelledby="doc-notes-label"
+              className="field min-h-28"
+              value={notes}
+              onChange={(event) => setNotes(event.target.value)}
+            />
           </div>
         </section>
 
@@ -6062,7 +6074,7 @@ function Modal({
       >
         <div className="mb-4 flex items-center justify-between gap-3">
           <h2 className="text-lg font-bold tracking-normal">{title}</h2>
-          <button type="button" className="icon-btn" title="Tutup" onClick={onClose}>
+          <button type="button" className="icon-btn" title="Tutup" aria-label="Tutup" onClick={onClose}>
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
